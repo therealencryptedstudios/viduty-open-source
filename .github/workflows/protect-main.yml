@@ -1,0 +1,56 @@
+name: Protect main
+
+# main only changes through pull requests that keiranross merges (see
+# CONTRIBUTING.md). GitHub's free plan can't lock a branch in a private
+# repository, so this undoes any push to main made by someone else. The
+# pushed commits are kept on a "rescued/..." branch, so no work is lost.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: protect-main
+  cancel-in-progress: false
+
+jobs:
+  undo:
+    name: Undo a push to main that isn't the owner's
+    if: github.actor != 'keiranross'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Put main back
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -eu
+          now=$(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)
+          # Undo while main still holds this push: at its tip, or under later pushes.
+          if [ "$now" != "$AFTER" ]; then
+            state=$(gh api "repos/$REPO/compare/$AFTER...$now" --jq .status 2>/dev/null || echo unknown)
+            if [ "$state" != "ahead" ]; then
+              echo "main ($now) no longer holds this push ($AFTER): nothing to undo."
+              exit 0
+            fi
+          fi
+          # Named after the commit it keeps: if the branch is there already, it holds the same work.
+          short=$(printf %s "$now" | cut -c1-7)
+          keep="rescued/$ACTOR-$short"
+          where="the branch $keep"
+          if ! gh api -X POST "repos/$REPO/git/refs" -f ref="refs/heads/$keep" -f sha="$now" >/dev/null 2>&1; then
+            have=$(gh api "repos/$REPO/git/ref/heads/$keep" --jq .object.sha 2>/dev/null || echo none)
+            if [ "$have" != "$now" ]; then where="the commit $now (a branch could not be made for it)"; fi
+          fi
+          gh api -X PATCH "repos/$REPO/git/refs/heads/main" -f sha="$BEFORE" -F force=true >/dev/null
+          echo "main is back at $BEFORE. The push by $ACTOR is kept on $where."
+          gh api -X POST "repos/$REPO/commits/$AFTER/comments" \
+            -f body="This was pushed straight to main, so it was undone: main only changes through pull requests (see CONTRIBUTING.md). The work is kept on $where. Open a pull request from it." >/dev/null \
+            || echo "Could not leave a comment on the commit."

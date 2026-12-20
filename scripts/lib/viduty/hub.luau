@@ -1,0 +1,11 @@
+-- viDuty: what one part keeps that another reads directly (require("viduty/hub")).
+-- The parts are one script, so this table is the same for all of them:
+--   people    police_duty's People (people.luau): names, charges, and
+--             people.peek(person, what), what an ID or a frisk would show,
+--             without showing it
+--   roadside  police_traffic's Roadside (roadside.luau): roadside.record(driver),
+--             the stop's rolls (blood alcohol, the car's contents, consent, mood)
+-- A part sets its own entry while it loads; a reader checks for nil.
+--   police_profile  the Police Profile (profile.luau / profile_core.luau): your tier
+--             (tier(), factor("trust" | "stress" | "resist" | "bribe")) and act(what, p)
+return {} :: { people: any?, roadside: any?, police_profile: any? }
