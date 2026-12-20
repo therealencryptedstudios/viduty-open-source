@@ -43,6 +43,16 @@ local WORDS = "Interact"
 -- on INPUT_INTERACT_LOCKON_POS (from the live kind table, 2026-12-08).
 local LET_GO_KIND = 0x2957E040
 local LET_GO_WORDS = "Let go"
+-- Next to your car (police.near_car from police_arrest) the same prompt says Put in car:
+-- they get in its back seat and you stay outside (police.put_in_car). PUT_IN is ours only;
+-- the game gets LET_GO_KIND for it.
+local PUT_IN = -1
+local PUT_IN_WORDS = "Put in car"
+-- Someone you put in a car from outside, while you stand next to it (police.take_out_ready):
+-- Take out, on the CAR (the same button as Let go: Y stays the car door). Press:
+-- police.take_out, and they get out and stand by it.
+local TAKE_OUT = -2
+local TAKE_OUT_WORDS = "Take out"
 -- Its button is cross (A), the one that picked Escort on the talk list: a
 -- press still held then would complete it at once once the game turns its
 -- actions back on (seen with the hint box). So a completion only counts once
@@ -62,6 +72,8 @@ local retry_at: { [string]: number } = {}
 local said: { [string]: boolean } = {} -- logged the first prompt on this person
 local kinds: { [string]: number } = {} -- person -> the kind of their prompt
 local held_arm: { [string]: boolean } = {} -- police.escorting
+local near_car: { [string]: boolean } = {} -- police.near_car: held next to your car
+local take_out_car: { [string]: string } = {} -- police.take_out_ready: the car they sit in, you beside it
 local in_car: { [string]: boolean } = {} -- police.in_car
 local settling: { [string]: boolean } = {} -- Let go made, cross not seen up since
 local list_open = false
@@ -109,6 +121,9 @@ local function words_buffer(text: string): buffer
 end
 local words = words_buffer(WORDS)
 local let_go_words = words_buffer(LET_GO_WORDS)
+local put_in_words = words_buffer(PUT_IN_WORDS)
+local take_out_words = words_buffer(TAKE_OUT_WORDS)
+local HOLDING = { [LET_GO_KIND] = LET_GO_WORDS, [PUT_IN] = PUT_IN_WORDS, [TAKE_OUT] = TAKE_OUT_WORDS } -- on cross, with its words
 
 -- The prompt kind a stopped or arrested person should have now (nil: none).
 local function call_native(...)
@@ -116,10 +131,16 @@ local function call_native(...)
 end
 
 local function kind_for(person: string): number?
-    if in_car[person] or not Util.can_speak(call_native, person) then
+    if in_car[person] then
+        return if take_out_car[person] ~= nil then TAKE_OUT else nil
+    end
+    if not Util.can_speak(call_native, person) then
         return nil
     end
-    return if held_arm[person] then LET_GO_KIND else DEFINITION
+    if held_arm[person] then
+        return if near_car[person] then PUT_IN else LET_GO_KIND
+    end
+    return DEFINITION
 end
 
 local function valid(id: number): boolean
@@ -131,15 +152,20 @@ end
 local function make(person: string, kind: number)
     made_at[person] = ticks
     retry_at[person] = nil
+    local game_kind = if HOLDING[kind] ~= nil then LET_GO_KIND else kind
+    local on = if kind == TAKE_OUT then take_out_car[person] else person
+    if on == nil then
+        return
+    end
     local ok, id = pcall(vise.native.call, "PLAYER::_REGISTER_STANDALONE_INTERACTION",
-        "i32,v3,h,v3,b,b,i32,b->i32", signed(kind), 0, 0, 0, person, 0, 0, 0, false, false, 0, false)
+        "i32,v3,h,v3,b,b,i32,b->i32", signed(game_kind), 0, 0, 0, on, 0, 0, 0, false, false, 0, false)
     if not ok or type(id) ~= "number" or id == 0 then
         retry_at[person] = ticks + REMAKE_TICKS
         log("the game made no prompt on a stopped person: " .. tostring(id))
         return
     end
     local text_ok, text_err = pcall(vise.native.call, "VISE::_SET_INTERACTION_PROMPT_TEXT", "i32,buf->", id,
-        if kind == LET_GO_KIND then let_go_words else words)
+        if kind == TAKE_OUT then take_out_words elseif kind == PUT_IN then put_in_words elseif kind == LET_GO_KIND then let_go_words else words)
     local granted, grant_err = pcall(vise.native.call, "PLAYER::_GRANT_INTERACTION", "i32->", id)
     if not granted then
         pcall(vise.native.call, "PLAYER::_UNREGISTER_STANDALONE_INTERACTION", "i32->", id)
@@ -150,11 +176,12 @@ local function make(person: string, kind: number)
     ids[person] = id
     kinds[person] = kind
     was_done[id] = false
-    settling[person] = kind == LET_GO_KIND or nil
-    if kind == LET_GO_KIND or not said[person] then
+    local holding = HOLDING[kind] ~= nil
+    settling[person] = holding or nil
+    if holding or not said[person] then
         said[person] = true
-        log(string.format("\"%s\" on %s (prompt %d)%s", if kind == LET_GO_KIND then LET_GO_WORDS else WORDS,
-            if kind == LET_GO_KIND then "the person you hold" else "a stopped person", id,
+        log(string.format("\"%s\" on %s (prompt %d)%s", HOLDING[kind] or WORDS,
+            if kind == TAKE_OUT then "the car they sit in" elseif holding then "the person you hold" else "a stopped person", id,
             if text_ok then "" else "; no words: " .. tostring(text_err)))
     end
 end
@@ -183,6 +210,8 @@ local function drop(person: string, why: string)
     said[person] = nil
     made_at[person] = nil
     held_arm[person] = nil
+    near_car[person] = nil
+    take_out_car[person] = nil
     in_car[person] = nil
     remove(person)
 end
@@ -203,9 +232,29 @@ for event, flags in { ["police.escorting"] = held_arm, ["police.in_car"] = in_ca
         local who = on_person(p)
         if who ~= nil then
             flags[who] = if type(p) == "table" and p.on == true then true else nil
+            if flags == held_arm and flags[who] == nil then
+                near_car[who] = nil
+            elseif flags == in_car and flags[who] == nil then
+                take_out_car[who] = nil
+            end
         end
     end)
 end
+-- police.near_car {person, car}: on the mod's own bus (VISE's event slots are nearly all taken).
+local on_local = vise.events.on_local or vise.events.on
+on_local("police.near_car", function(p: any)
+    local who = on_person(p)
+    if who ~= nil then
+        near_car[who] = if type(p) == "table" and type(p.car) == "string" then true else nil
+    end
+end)
+on_local("police.take_out_ready", function(p: any)
+    local who = on_person(p)
+    if who ~= nil then
+        local car = if type(p) == "table" and type(p.car) == "string" and #p.car == 32 then from_hex(p.car) else nil
+        take_out_car[who] = if car ~= nil and vise.native.handle_valid(car) then car else nil
+    end
+end)
 for event, why in { ["police.let_go"] = "let go", ["police.released"] = "you walked away" } do
     vise.events.on(event, function(p: any)
         local who = on_person(p)
@@ -308,12 +357,20 @@ vise.on_tick(function()
         if id ~= nil then
             local ok, done = pcall(vise.native.call, "PLAYER::_GET_HAS_INTERACTION_BEEN_COMPLETED", "i32->b", id)
             local now = ok and done == true
-            if now and not was_done[id] and kinds[person] == LET_GO_KIND and settling[person] then
-                log("Let go ignored: cross was still held from picking Escort")
-            elseif now and not was_done[id] and kinds[person] == LET_GO_KIND then
+            local holding = HOLDING[kinds[person]] ~= nil
+            local what = HOLDING[kinds[person]] or LET_GO_WORDS
+            if now and not was_done[id] and holding and settling[person] then
+                log(what .. " ignored: cross was still held from picking Escort")
+            elseif now and not was_done[id] and holding then
                 local moving = hurrying()
                 if moving ~= nil then
-                    log("Let go ignored: you're " .. moving .. " (cross is also the sprint button)")
+                    log(what .. " ignored: you're " .. moving .. " (cross is also the sprint button)")
+                elseif kinds[person] == PUT_IN then
+                    log("Put in car pressed")
+                    vise.events.emit("police.put_in_car", { person = to_hex(person) })
+                elseif kinds[person] == TAKE_OUT then
+                    log("Take out pressed")
+                    vise.events.emit("police.take_out", { person = to_hex(person) })
                 else
                     log("Let go pressed")
                     vise.events.emit("police.escort", { person = to_hex(person), on = false })

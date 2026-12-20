@@ -24,6 +24,7 @@ return function(vise: any)
 local Util = require("viduty/util")
 local Clips = require("viduty/clips")
 local Booking = require("viduty/booking")
+local Settings = require("viduty/settings") :: any
 
 -- Task status: 0 waiting to start, 1 running, 2 seen running too; 7 ended.
 -- Only 3 and up count as ended here: giving a task again while it runs
@@ -50,8 +51,27 @@ local PIN_RIGHT, PIN_FORWARD = 0.40, 0.15
 -- -1, stop range; the 3rd of its five bools must be true or it ends on
 -- arrival; task status 1/2 running, 7 ended) to a spot at your right
 -- shoulder, collision on, their own legs walking. PIN = true is the old way.
+-- 2026-12-15 the pin is back (user: "actually hold them instead of follow"; setting
+-- escort_hold), with guards: their legs play the game's cuffed locomotion at your pace
+-- (WALK_CLIPS), and a pin the game drops puts them back on your level at your side and
+-- they're led from there (the follow task), never left loose (PIN_LOST).
+-- 2026-12-16 live: pinned, the cuffed walk clip was given and read as playing, yet they slid
+-- along beside you (user: "no animation for escort, they just float"). So the pin is off again
+-- and the hold is KEEP: led by the follow task (their own cuffed walk, live), and each tick
+-- moved the rest of the way to the spot at your left side (keep_at_side), so they stay at
+-- your side instead of trailing behind.
 local PIN = false
-local LEAD_RIGHT, LEAD_FORWARD = 0.6, 0.25 -- at your right shoulder, a little ahead: you hold their arm
+local KEEP = Settings.escort_hold ~= false
+local KEEP_MIN_M = 0.1 -- closer than this to their spot: left alone
+local KEEP_MAX_M = 1.5 -- further: the follow task brings them (blocked, or just taken)
+local KEEP_STEP_M = 0.1 -- moved at most this far a tick
+local KEEP_SHARE = 0.4 -- of the way to their spot, a tick
+local KEEP_UP_M = 1.2 -- you this far above or below them (stairs, a ledge): left to the follow task
+local PIN_LOST = "the pin to your side didn't hold"
+-- At your left, a hand ahead: where the game's own paired arrest hold puts the held person
+-- (loco_victim against loco_attacker from one origin: right -0.62, ahead 0.03-0.16, measured
+-- live 2026-12-16 in hold_probe). Your hands (GRIP, below) reach there.
+local LEAD_RIGHT, LEAD_FORWARD = -0.6, 0.15
 local LEAD_STOP_M = 0.45
 local LEAD_MAX_M = 9.0 -- further than this behind you: let go (you left them)
 local FOLLOW_TASK = 68 -- GET_SCRIPT_TASK_STATUS id of TASK_FOLLOW_TO_OFFSET_OF_ENTITY (live 2026-12-08)
@@ -65,6 +85,23 @@ local FEET_MOVE_M = 0.4 -- you moved more than this between checks: walking
 local ANIMS = true -- false = no clips (instant cuff, motion-state legs): the revert switch
 -- The paired cuff/uncuff clips (false: instant cuffs, as before the clips).
 local PAIRED = true
+-- Cuffing is the game's own police arrest (user 2026-12-15: "the same animations the
+-- default game police use, FULLY synced"): TASK::TASK_ARREST_PED(officer, them), the
+-- task the game's cops run (task type 0x52); the game lines you up and cuffs them.
+-- Handler traced 2026-12-15: native lock, both handles resolved (nil: nothing), the
+-- target's arrester set, a task from the shared pool (full: int3, so given ONCE per
+-- arrest), handed over by the same call as PLAY_ENTITY_SCRIPTED_ANIM. Watched with
+-- _IS_PED_ARRESTING_ANY_PED (a task-tree read) and IS_PED_CUFFED; IS_PED_BEING_ARRESTED
+-- is a stub that always says 0. Not seen running by ARREST_SHOW_MS: the CUFF_CLIPS pair.
+-- Setting arrest_game_anims = false: the CUFF_CLIPS pair only, as before.
+local GAME_ARREST = Settings.arrest_game_anims ~= false
+local ARREST_SHOW_MS = 2000 -- the task not running by then: the clips instead
+local ARREST_MAX_MS = 25000 -- not cuffed by then: cuffed at once
+local ARREST_SETTLE_MS = 1000 -- the task ended: this long for the game's cuffs before ours
+-- Combat attribute 13 is CanArrest (VISE v0.8.0 notes, the game's eCombatAttributes table).
+-- The task refused you, the player, as arrester on 2026-12-16 (an 'allowed to arrest' bit):
+-- it's set on the officer before the task is given. Live check pending (2026-12-18).
+local CAN_ARREST = 13
 local CUFF_CLIPS = {
 	dict = vise.joaat("scripted@story@bil_preci@ig4_penthouse_arrest"),
 	them = vise.joaat("arrest_near_side_lucia"), you = vise.joaat("arrest_near_sidearrest_officer"), seconds = 2.43,
@@ -80,9 +117,12 @@ local UNCUFF_CLIPS = {
 	lift = 0,
 }
 -- Your feet and the lowering while your cuff clip plays: lib\viduty_clips.luau.
--- Their legs while you hold them: the cuffed walk and idle, looped.
+-- Their legs while you hold them: the game's own cuffed locomotion, looped at your pace
+-- (the set holds idle, walk, run, sprint and sit; read with OpenRAGE 2026-12-15).
 local WALK_CLIPS = { dict = vise.joaat("gameplay@locomotion@male_generic@handcuffed"),
-	walk = vise.joaat("walk"), idle = vise.joaat("idle") }
+	walk = vise.joaat("walk"), idle = vise.joaat("idle"), run = vise.joaat("run"), sprint = vise.joaat("sprint") }
+local PACE_NAMES = { [0] = "idle", "walk", "run", "sprint" }
+local STILL_V = 0.5 -- m/s: under this you're standing (their idle)
 -- Player flags (eAnimPlayerFlags): APF_ISPLAYING 0x10 (the clip advances; without
 -- it nothing moved live), APF_ISLOOPED 0x20, APF_ISFINISHAUTOREMOVE 0x8000.
 local LOOPED = 0x30 -- playing, looped
@@ -162,6 +202,14 @@ type Arrested = {
 	strays: number?, -- stand-again tasks given in a row for walking off
 	lead_pace: number?, -- led by the arm: the pace last given (1 walk, 2 run, 3 sprint), nil: not led
 	lead_again: number?, -- lead tasks given again in a row for having ended
+	leg_pace: number?, -- pinned: the pace their legs were last given (0 idle .. 3 sprint)
+	pinned_at: number?, -- tick the pin went on (logged when the game drops it)
+	lead_only: boolean?, -- the pin didn't hold this hold: led by the follow task instead
+	near_car: string?, -- held next to your car (its back seat free): the prompt says Put in car
+	placed: string?, -- the car they're kept seated in (put in from outside, or you got out): Take out frees them
+	hold_after_out: boolean?, -- Take out pressed: you hold their arm once they're out
+	take_out_car: string?, -- you're next to `placed` on foot: Take out is shown on it
+	kept: number?, kept_max: number?, -- this hold: moves to your side, and the furthest one
 }
 
 local arrested: { [string]: Arrested } = {}
@@ -231,10 +279,12 @@ local function motion(person: string, state: Arrested, walking: boolean)
 	end
 end
 
--- Their legs while pinned: the cuffed walk or idle clip once its dict is
--- loaded (given when you start or stop moving, or when it has ended);
--- the game's motion states until then.
-local function legs(person: string, state: Arrested, walking: boolean)
+-- Their legs while pinned: the cuffed idle, walk, run or sprint clip (pace 0..3) once
+-- its dict is loaded (given when your pace changes, or when it has ended); the game's
+-- motion states until then.
+local function legs(person: string, state: Arrested, pace: number)
+	local walking = pace > 0
+	state.leg_pace = pace
 	if state.clip_off or clips_ready(WALK_CLIPS.dict, false) ~= "ready" then
 		motion(person, state, walking)
 		return
@@ -245,12 +295,12 @@ local function legs(person: string, state: Arrested, walking: boolean)
 			state.clip_unseen = 0
 		end
 	end
-	local clip = if walking then WALK_CLIPS.walk else WALK_CLIPS.idle
+	local clip = if pace >= 3 then WALK_CLIPS.sprint elseif pace == 2 then WALK_CLIPS.run elseif walking then WALK_CLIPS.walk else WALK_CLIPS.idle
 	local again = clip == state.clip
 	if again and state.clip_unseen == 0 then
 		return -- playing
 	end
-	local name = if walking then "walk" else "idle"
+	local name = PACE_NAMES[if pace > 3 then 3 else pace] or "walk"
 	if state.clip_unseen >= LEG_TRIES then
 		if state.clip ~= nil then
 			stop_clip(person, WALK_CLIPS.dict, state.clip)
@@ -276,6 +326,8 @@ local function pin(person: string, state: Arrested, me: string): boolean
 	end
 	call("ENTITY::SET_ENTITY_NO_COLLISION_ENTITY", "h,h,b->", person, me, false)
 	state.attached = true
+	state.pinned_at = ticks
+	state.leg_pace = nil
 	state.last_x, state.last_y = position(me)
 	state.last_x, state.last_y = state.last_x or 0, state.last_y or 0
 	return true
@@ -284,6 +336,7 @@ end
 local function unpin(person: string, state: Arrested)
 	call("ENTITY::DETACH_ENTITY", "h,b,b->", person, false, false)
 	state.attached = false
+	state.leg_pace = nil
 	if state.clip ~= nil then
 		stop_clip(person, WALK_CLIPS.dict, state.clip)
 		state.clip = nil
@@ -291,7 +344,7 @@ local function unpin(person: string, state: Arrested)
 	motion(person, state, false)
 end
 
--- Led by the arm: they walk at your right shoulder at your pace (the follow
+-- Led by the arm: they walk at your left side at your pace (the follow
 -- task; see PIN). Given again when your pace changes or the task ended.
 local PACE_SLACK = 0.5 -- m/s: a pace is kept this far past its edge, so it doesn't flip
 -- Fallen behind (live 2026-12-11: 5.2 m behind while you walked): they hurry until close again.
@@ -317,6 +370,27 @@ local function pace_for(me: string, now: number?, far: number): number
 		elseif far > CAUGHT_M and (now or 1) > pace then now :: number else 1
 	return if hurry > pace then hurry else pace
 end
+-- Your pace for their legs while pinned: 0 standing, 1 walk, 2 run, 3 sprint; the pace
+-- they have (`now`) is kept a little past its edges, so it doesn't flip.
+local LEG_CUTS = { STILL_V, WALK_V, RUN_V }
+local function leg_pace(me: string, now: number?): number
+	local _, v = call("ENTITY::GET_ENTITY_SPEED", "h->f32", me)
+	local speed = if type(v) == "number" then v else 0
+	local pace = 0
+	for i, cut in LEG_CUTS do
+		if speed >= cut then
+			pace = i
+		end
+	end
+	if now ~= nil and now ~= pace and now >= 0 and now <= 3 then
+		local lo = if now == 0 then -math.huge else LEG_CUTS[now] - (if now == 1 then 0.2 else PACE_SLACK)
+		local hi = if now == 3 then math.huge else LEG_CUTS[now + 1] + (if now == 0 then 0.2 else PACE_SLACK)
+		if speed >= lo and speed < hi then
+			pace = now
+		end
+	end
+	return pace
+end
 local function lead(person: string, state: Arrested, me: string, pace: number): boolean
 	if not call("TASK::TASK_FOLLOW_TO_OFFSET_OF_ENTITY", "h,h,v3,f32,i32,f32,b,b,b,b,b->", person, me,
 		LEAD_RIGHT, LEAD_FORWARD, 0.0, pace + 0.0, -1, LEAD_STOP_M, false, false, true, false, false) then
@@ -332,33 +406,104 @@ local function hold_arm(person: string, state: Arrested, me: string, far: number
 	if state.rooted then
 		unroot(person, state)
 	end
-	clips_ready(WALK_CLIPS.dict, true) -- start loading the leg clips
+	if PIN then
+		clips_ready(WALK_CLIPS.dict, true) -- start loading the leg clips
+	end
 	state.clip_unseen = 0
 	state.clip_off = false
+	state.kept, state.kept_max = 0, 0
 	vise.events.emit("police.escorting", { person = to_hex(person), on = true })
 	if not PIN then
 		state.lead_again = 0
 		if vehicle_busy(me) then
 			log("holding them by the arm; you're in a vehicle, so they wait")
 		elseif lead(person, state, me, pace_for(me, nil, far)) then
-			log(string.format("holding them by the arm: they walk at your side (%.1f m away)", far))
+			log(string.format("holding them by the arm: they walk at your side%s (%.1f m away)", if KEEP then ", kept there" else "", far))
 		end
 		return true
 	end
+	state.lead_only = nil
 	if vehicle_busy(me) then
 		log("holding them by the arm; you're in a vehicle, so not pinned to your side")
 	elseif far > PIN_REACH_M then
 		log(string.format("holding them by the arm; %.1f m away, pinned once you're closer", far))
 	elseif pin(person, state, me) then
-		log("holding them by the arm, pinned to your side")
+		log("holding them by the arm, pinned to your side") -- legs from the next fast check
 	end
 	return true
+end
+
+-- The game dropped the pin: back on your level at your side, and led by the follow
+-- task for the rest of this hold (2026-12-11 a prisoner the game let go of while pinned fell
+-- through the ground and died). False when the follow task couldn't be given.
+local function pin_lost(person: string, state: Arrested, me: string): boolean
+	local held = if state.pinned_at ~= nil then ticks - state.pinned_at else -1
+	unpin(person, state)
+	local mx, my, mz = position(me)
+	local ok, fx, fy = call("ENTITY::GET_ENTITY_FORWARD_VECTOR", "h->v3", me)
+	if mx ~= nil and my ~= nil and mz ~= nil and ok and type(fx) == "number" and type(fy) == "number" then
+		-- right of you = your forward turned a quarter clockwise: (fy, -fx)
+		call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET", "h,v3,b,b,b,f32->", person,
+			mx + fy * LEAD_RIGHT + fx * LEAD_FORWARD, my - fx * LEAD_RIGHT + fy * LEAD_FORWARD, mz, false, false, false, 0.0)
+	end
+	state.lead_only = true
+	log(string.format("held person: %s (after %d ticks pinned); put back at your side, led from here", PIN_LOST, held))
+	return lead(person, state, me, pace_for(me, nil, 1.0))
+end
+
+-- police.near_car {person, car}: the person you hold is next to your car with a free back
+-- seat (police_interact's prompt says Put in car), or no longer (car nil).
+local function set_near(person: string, state: Arrested, car: string?)
+	if state.near_car == car then
+		return
+	end
+	state.near_car = car
+	vise.events.emit("police.near_car", { person = to_hex(person), car = if car ~= nil then to_hex(car) else nil })
+	log(if car ~= nil then "held person: next to your car; the prompt says Put in car" else "held person: away from your car")
+end
+
+-- police.take_out_ready {person, car}: you're on foot next to the car you put them in, and
+-- they sit in it (police_interact puts Take out on the car), or no longer (car nil).
+local function set_take_out(person: string, state: Arrested, car: string?)
+	if state.take_out_car == car then
+		return
+	end
+	state.take_out_car = car
+	vise.events.emit("police.take_out_ready", { person = to_hex(person), car = if car ~= nil then to_hex(car) else nil })
+	log(if car ~= nil then "arrested person: you're next to the car they sit in; Take out is on it" else "arrested person: no Take out now")
+end
+
+-- Each tick while led: moved part of the way to the spot at your side (LEAD_RIGHT) (their own
+-- walk keeps going: keep tasks on, their height kept, so the game keeps them on the ground).
+local function keep_at_side(person: string, state: Arrested, mx: number, my: number, mz: number, fx: number, fy: number)
+	local px, py, pz = position(person)
+	if px == nil or py == nil or pz == nil or math.abs(pz - mz) > KEEP_UP_M then
+		return
+	end
+	-- right of you = your forward turned a quarter clockwise: (fy, -fx)
+	local dx = mx + fy * LEAD_RIGHT + fx * LEAD_FORWARD - px
+	local dy = my - fx * LEAD_RIGHT + fy * LEAD_FORWARD - py
+	local d = math.sqrt(dx * dx + dy * dy)
+	if d < KEEP_MIN_M or d > KEEP_MAX_M then
+		return
+	end
+	local step = math.min(d * KEEP_SHARE, KEEP_STEP_M)
+	if call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET", "h,v3,b,b,b,f32->", person, px + dx / d * step, py + dy / d * step, pz, true, false, false, 0.0) then
+		state.kept = (state.kept or 0) + 1
+		state.kept_max = math.max(state.kept_max or 0, d)
+	end
 end
 
 local function drop_arm(person: string, state: Arrested, why: string, stand_after: boolean)
 	if state.attached then
 		unpin(person, state)
 	end
+	if (state.kept or 0) > 0 then
+		log(string.format("held person: kept at your side %d times this hold, %.2f m away at most", state.kept :: number, state.kept_max or 0))
+	end
+	state.kept, state.kept_max = 0, 0
+	set_near(person, state, nil)
+	state.lead_only = nil
 	state.lead_pace = nil
 	state.held = false
 	vise.events.emit("police.escorting", { person = to_hex(person), on = false })
@@ -518,7 +663,7 @@ local function lost_hold(person: string, state: Arrested, me: string): string?
 	if state.attached then
 		local ok_a, on = call("ENTITY::IS_ENTITY_ATTACHED_TO_ENTITY", "h,h->b", person, me)
 		if ok_a and on ~= true then
-			return "the pin to your side didn't hold"
+			return PIN_LOST
 		end
 	end
 	return nil
@@ -562,6 +707,38 @@ local function free_seat(car: string, person: string): number?
 		end
 		if free then
 			return seat
+		end
+	end
+	return nil
+end
+
+-- Put in car (user 2026-12-15: "put them in the car without having to get in yourself"):
+-- the car you last sat in or your patrol car, next to you with a free back seat. They get in
+-- by the same enter task as a ride; you stay outside and they stay seated (`placed`) until
+-- you get in that car, which makes it an ordinary ride.
+local PUT_IN_M = 4.0 -- you within this of the car's middle (a step more once shown)
+local my_car: string? = nil -- the last car you sat in (a car: player_car checked it)
+local patrol_car: string? = nil -- your patrol car (police.patrol_car)
+local put_ins: { string } = {} -- Put in car pressed (police.put_in_car), done in the tick
+local TAKE_OUT_M = 4.0 -- Take out: you on foot within this of the car you put them in (a step more once shown)
+local take_outs: { string } = {} -- Take out pressed (police.take_out), done in the tick
+local function car_by_you(person: string, me: string, shown: string?): string?
+	local list: { string } = {}
+	if my_car ~= nil then
+		table.insert(list, my_car)
+	end
+	if patrol_car ~= nil and patrol_car ~= my_car then
+		table.insert(list, patrol_car)
+	end
+	for _, c in list do
+		if vise.native.handle_valid(c) and not no_back[c] then
+			local far = distance(me, c)
+			if far ~= nil and far <= PUT_IN_M + (if c == shown then 1.0 else 0) then
+				local ok, passengers = call("VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", "h->i32", c)
+				if ok and type(passengers) == "number" and passengers >= 3 and free_seat(c, person) ~= nil then
+					return c
+				end
+			end
 		end
 	end
 	return nil
@@ -660,7 +837,9 @@ local booking_kit = Booking.new({ call = call, log = log, notice = notice, say =
 
 -- The car part of the escort. Returns true when it looked after the person
 -- this check (so the standing task is left alone).
-local function car_step(person: string, state: Arrested, me: string, car: string?): boolean
+-- `outside`: you aren't in `car` (they were put in from outside), so the back-seat proof
+-- (measured from you) is skipped; the seat is one of the two back ones anyway.
+local function car_step(person: string, state: Arrested, me: string, car: string?, outside: boolean?): boolean
 	if car ~= nil then
 		if state.phase == "out" and sitting_in(person, car) then
 			state.phase, state.car = "in", car -- you got back in before they were out
@@ -670,7 +849,7 @@ local function car_step(person: string, state: Arrested, me: string, car: string
 			if sitting_in(person, car) then
 				if string.sub(state.car_said or "", 1, 11) ~= "in your car" then
 					keep_cuffed(person)
-					if not in_back(person, me, car) then
+					if not outside and not in_back(person, me, car) then
 						if not state.moved and state.seat ~= nil then
 							state.moved = true
 							if call("PED::SET_PED_INTO_VEHICLE", "h,h,i32->", person, car, state.seat) then
@@ -777,13 +956,28 @@ local function car_step(person: string, state: Arrested, me: string, car: string
 		end
 		return true
 	end
-	-- On foot again (or they never got in): they stand by the car.
+	-- On foot again (or they never got in): they stand by the car, or you hold their arm (Take out).
 	keep_cuffed(person)
 	state.phase, state.car, state.seat, state.car_tries = nil, nil, nil, 0
 	state.again = 0
 	if state.told_in_car then
 		state.told_in_car = false
 		vise.events.emit("police.in_car", { person = to_hex(person), on = false })
+	end
+	local take_hold = state.hold_after_out == true
+	state.hold_after_out = nil
+	if take_hold and not vehicle_busy(me) then
+		local far = distance(person, me)
+		if far ~= nil and far <= HOLD_MAX_M then
+			for other, other_state in arrested do
+				if other ~= person and other_state.held then
+					drop_arm(other, other_state, "you took someone else's arm", true)
+				end
+			end
+			hold_arm(person, state, me, far)
+			say(state, "out; you hold their arm")
+			return true
+		end
 	end
 	if stand(person) then
 		root(person, state)
@@ -804,17 +998,117 @@ type Move = {
 	seen: boolean, -- their clip was seen playing
 	me: string?, -- who got your clip
 	by: string?, -- a backup officer cuffing them in your place (police.arrest's by); nil: you
+	task: boolean?, -- cuffing with the game's arrest task (GAME_ARREST) rather than clips
+	arrester: string?, -- who was given the task
+	task_ms: number?, -- when it was given (uptime ms)
+	ended_ms: number?, -- when it was first seen no longer running
 }
+
+local function now_ms(): number
+	local ok, st = pcall(vise.stats)
+	if ok and type(st) == "table" and type(st.uptime_ms) == "number" then
+		return st.uptime_ms
+	end
+	return ticks * 50 -- (about 20 ticks a second, live)
+end
 
 
 local moves: { [string]: Move } = {}
+
+-- Your hand on their arm (2026-12-16; the user: "still no animation", the person seemed to float
+-- beside you). While you lead someone on foot, your upper body plays the game's own arrest hold
+-- (chr_jason@arrest@loco_attacker "idle"): upper body only, secondary slot, looped, so your legs
+-- walk, run and turn as ever. Seen live in hold_probe: it keeps playing while you walk (speed
+-- 1.8). Not with a weapon in your hand, in a vehicle, on a ladder or mid-clip; given once and
+-- again only if it stopped (the task pool can't take one a tick). Settings.escort_grip off: none.
+local GRIP = Settings.escort_grip ~= false
+local GRIP_DICT = vise.joaat("gameplay@grapple@unarmed@chr_jason@arrest@loco_attacker")
+local GRIP_CLIP = vise.joaat("idle")
+local GRIP_FLAGS = 0x200021 -- eAnimPlayerFlags: secondary slot, looped, upper body only
+local GRIP_CHECK_TICKS = 20 -- about once a second: still playing, still unarmed
+local GRIP_MAX_AGAIN = 8 -- given again at most this many times a hold, if it stopped
+local UNARMED = 0x5595784F
+local grip_on: string? = nil
+local grip_again = 0
+
+local function grip_off(why: string)
+	if grip_on ~= nil then
+		stop_clip(grip_on, GRIP_DICT, GRIP_CLIP)
+		log("your hand off their arm: " .. why)
+		grip_on = nil
+	end
+end
+
+-- Each tick: who you lead on foot gets your hand on their arm; checks only now and then.
+local function grip_step()
+	if not GRIP then
+		return
+	end
+	local leading = false
+	for person, state in arrested do
+		if state.held and state.lead_pace ~= nil and state.phase == nil and moves[person] == nil then
+			leading = true
+			break
+		end
+	end
+	if not leading then
+		grip_off("not leading anyone on foot")
+		grip_again = 0
+		return
+	end
+	if grip_on ~= nil and ticks % GRIP_CHECK_TICKS ~= 0 then
+		return
+	end
+	if grip_on == nil and clips_ready(GRIP_DICT, true) ~= "ready" then
+		return -- loading (asked for), or not in this game
+	end
+	local me = player_ped()
+	if me == nil then
+		return
+	end
+	local why: string? = nil
+	if vehicle_busy(me) then
+		why = "you're getting in or in a vehicle"
+	elseif your_ender(me) ~= nil then
+		why = your_ender(me)
+	else
+		local ok, weapon = call("WEAPON::GET_SELECTED_PED_WEAPON", "h->u32", me)
+		if ok and type(weapon) == "number" and weapon ~= 0 and weapon ~= UNARMED then
+			why = "a weapon in your hand"
+		end
+	end
+	if why ~= nil then
+		grip_off(why)
+		return
+	end
+	if grip_on == me then
+		if playing(me, GRIP_DICT, GRIP_CLIP) or grip_again >= GRIP_MAX_AGAIN then
+			return
+		end
+		grip_again += 1
+	elseif grip_on ~= nil then
+		grip_off("you changed character")
+	end
+	if clips_ready(GRIP_DICT, true) ~= "ready" then
+		return
+	end
+	if play(me, GRIP_DICT, GRIP_CLIP, GRIP_FLAGS) then
+		log(if grip_on == me then string.format("your hand back on their arm (the hold had stopped; %d of %d)", grip_again, GRIP_MAX_AGAIN)
+			else "your hand on their arm: the game's arrest hold on your upper body")
+		grip_on = me
+	end
+end
 
 local function start_move(person: string, kind: string, by: string?)
 	local state = arrested[person]
 	if state ~= nil and state.rooted then
 		unroot(person, state) -- the uncuffing clips move them
 	end
-	moves[person] = { kind = kind, clips = if kind == "cuff" then CUFF_CLIPS else UNCUFF_CLIPS, started = 0, waited = 0, seen = false, by = by }
+	moves[person] = { kind = kind, clips = if kind == "cuff" then CUFF_CLIPS else UNCUFF_CLIPS, started = 0, waited = 0, seen = false, by = by,
+		-- The game's arrest task never runs with you (the player) as the officer: its handler
+		-- skips any arrester marked in a per-entity flag table, and you are (RE + a held-still
+		-- live test, 2026-12-16). So only backup officers use it; you go straight to the clips.
+		task = kind == "cuff" and GAME_ARREST and by ~= nil }
 end
 
 local function where(at: At?): string
@@ -855,7 +1149,72 @@ local function is_dead(ped: string): boolean
 	return ok and dead == true
 end
 
+-- Cuffing with the game's own arrest task (GAME_ARREST). True: cuffed now.
+local function step_arrest_task(person: string, move: Move): boolean
+	local me = move.by or player_ped()
+	if move.arrester == nil then
+		if is_dead(person) then
+			vise.events.emit("police.unhold", { person = to_hex(person) })
+			return finish_move(person, move, "they died before the arrest; not done", false)
+		end
+		local far = if me ~= nil then distance(person, me) else nil
+		if me == nil or is_dead(me) or vehicle_busy(me) or far == nil or far > PIN_REACH_M then
+			return finish_move(person, move, "you're dead, in a vehicle or too far for the arrest; done at once", true)
+		end
+		call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", me, CAN_ARREST, true)
+		if not call("TASK::TASK_ARREST_PED", "h,h->", me, person) then
+			move.task = false
+			log("cuff: the game's arrest couldn't be given; the clips instead")
+			return false
+		end
+		move.arrester, move.task_ms = me, now_ms()
+		log(string.format("cuff: the game's arrest given (%s, %.1f m); they're at %s, you at %s",
+			if move.by ~= nil then "a backup officer" else "you", far, where(place(person)), where(place(me))))
+		return false
+	end
+	local arrester = move.arrester :: string
+	local since = now_ms() - (move.task_ms or 0)
+	local ok_c, cuffed = call("TASK::IS_PED_CUFFED", "h->b", person)
+	if ok_c and cuffed == true then
+		log(string.format("cuff: the game's arrest cuffed them after %.1f s; they're at %s, you at %s", since / 1000,
+			where(place(person)), where(place(arrester))))
+		return finish_move(person, move, nil, true)
+	end
+	if is_dead(person) then
+		vise.events.emit("police.unhold", { person = to_hex(person) })
+		return finish_move(person, move, "they died during the arrest; not cuffed", false)
+	end
+	if not vise.native.handle_valid(arrester) or is_dead(arrester) then
+		return finish_move(person, move, "the officer is gone or dead; cuffed at once", true)
+	end
+	local ok_a, on = call("TASK::_IS_PED_ARRESTING_ANY_PED", "h->b", arrester)
+	if ok_a and on == true then
+		if not move.seen then
+			move.seen = true
+			log(string.format("cuff: the game's arrest is running (%.1f s in)", since / 1000))
+		end
+	elseif move.seen then
+		-- The cuffed flag may come a moment after the task ends: wait ARREST_SETTLE_MS for it.
+		move.ended_ms = move.ended_ms or now_ms()
+		if now_ms() - (move.ended_ms :: number) > ARREST_SETTLE_MS then
+			return finish_move(person, move, string.format("the game's arrest ended after %.1f s without cuffs; cuffed at once", since / 1000), true)
+		end
+	elseif since > ARREST_SHOW_MS then
+		-- Never ran (the game may not let you, the player, run it): the clips instead.
+		move.task, move.arrester = false, nil
+		log(string.format("cuff: the game's arrest didn't run within %.1f s; the clips instead", ARREST_SHOW_MS / 1000))
+		return false
+	end
+	if since > ARREST_MAX_MS then
+		return finish_move(person, move, "the game's arrest took too long; cuffed at once", true)
+	end
+	return false
+end
+
 local function step_move(person: string, move: Move): boolean
+	if move.task then
+		return step_arrest_task(person, move)
+	end
 	local clips = move.clips
 	if move.started == 0 then
 		move.waited += 1
@@ -1006,6 +1365,31 @@ local function look_after(person: string, state: Arrested, me: string, car: stri
 	if ticks % KEEP_TICKS == 0 then
 		keep(person)
 	end
+	-- Put in a car from outside: they ride in that one, whatever you sit in, until you get in it.
+	-- Seated in a car and you get out (2026-12-16; the user: put them in, get in, get out, "they get
+	-- out and get stuck"): they stay in their seat, Take out on the car, as if put in from outside.
+	if state.placed == nil and state.phase == "in" and state.car ~= nil and car == nil and not in_vehicle
+		and not state.booked and vise.native.handle_valid(state.car) and sitting_in(person, state.car) then
+		state.placed = state.car
+		log("arrested person: you got out; they stay in their seat (Take out is on the car)")
+	end
+	local ride = car
+	if state.placed ~= nil then
+		if not vise.native.handle_valid(state.placed) or state.phase == nil then
+			state.placed = nil -- the car is gone, or they're out of it
+		else
+			ride = state.placed -- you in it too: an ordinary ride, and they stay when you get out
+		end
+	end
+	-- Take out: you on foot next to the car you put them in, they seated in it.
+	local out_of: string? = nil
+	if state.placed ~= nil and car == nil and not in_vehicle and sitting_in(person, state.placed) then
+		local far = distance(me, state.placed)
+		if far ~= nil and far <= TAKE_OUT_M + (if state.take_out_car == state.placed then 1.0 else 0) then
+			out_of = state.placed
+		end
+	end
+	set_take_out(person, state, out_of)
 	if state.held or state.phase ~= nil then
 		state.stand_x, state.stand_y, state.strays = nil, nil, 0 -- a new standing spot once they stand again
 		if state.rooted then
@@ -1018,7 +1402,7 @@ local function look_after(person: string, state: Arrested, me: string, car: stri
 		if state.held then
 			drop_arm(person, state, "you got in a car", false)
 		end
-		if car_step(person, state, me, if state.booked then nil else car) then
+		if car_step(person, state, me, if state.booked then nil else ride, ride ~= nil and ride ~= car) then
 			return
 		end
 	end
@@ -1027,7 +1411,17 @@ local function look_after(person: string, state: Arrested, me: string, car: stri
 		if in_vehicle and last_why ~= nil then
 			notice(last_why)
 		end
-		if not PIN then
+		if why == PIN_LOST then
+			if pin_lost(person, state, me) then
+				set_near(person, state, car_by_you(person, me, state.near_car))
+				return
+			end
+			why = PIN_LOST .. "; couldn't lead them either"
+		end
+		if why == nil and not vehicle_busy(me) then
+			set_near(person, state, car_by_you(person, me, state.near_car))
+		end
+		if not PIN or state.lead_only then
 			-- Led by the arm: kept at your side at your pace; let go if left behind.
 			local far = if vehicle_busy(me) then nil else distance(person, me)
 			if why == nil and far ~= nil and far > LEAD_MAX_M then
@@ -1068,13 +1462,8 @@ local function look_after(person: string, state: Arrested, me: string, car: stri
 			drop_arm(person, state, why, true)
 		elseif not state.attached then
 			-- waiting: getting in a vehicle, or not close enough yet
-		else
-			local x, y = position(me)
-			if x ~= nil and y ~= nil then
-				local moved = math.sqrt((x - state.last_x) ^ 2 + (y - state.last_y) ^ 2)
-				state.last_x, state.last_y = x, y
-				legs(person, state, moved > FEET_MOVE_M)
-			end
+		elseif state.pinned_at ~= ticks then -- pinned this tick: legs from the next fast check
+			legs(person, state, leg_pace(me, state.leg_pace)) -- a clip that ended is given again
 		end
 		return
 	end
@@ -1259,6 +1648,70 @@ vise.events.on("police.escort", function(p: any)
 	end
 end)
 
+-- Put in car (police_interact) and your patrol car (police_patrol): on the mod's own bus,
+-- VISE's event slots being nearly all taken.
+local on_local = vise.events.on_local or vise.events.on
+on_local("police.put_in_car", function(p: any)
+	if type(p) == "table" and type(p.person) == "string" then
+		table.insert(put_ins, from_hex(p.person))
+	end
+end)
+on_local("police.patrol_car", function(p: any)
+	if type(p) == "table" and type(p.car) == "string" then
+		patrol_car = from_hex(p.car)
+	end
+end)
+on_local("police.take_out", function(p: any)
+	if type(p) == "table" and type(p.person) == "string" then
+		table.insert(take_outs, from_hex(p.person))
+	end
+end)
+
+-- Take out pressed: they get out of the car you put them in and stand by it, cuffed.
+local function take_out_requests()
+	local list = take_outs
+	take_outs = {}
+	local me = player_ped()
+	for _, person in list do
+		local state = arrested[person]
+		if state == nil or state.placed == nil or state.phase ~= "in" or me == nil then
+			log("take out: they aren't sitting in the car you put them in")
+			continue
+		end
+		state.placed = nil
+		state.hold_after_out = true -- once out: you hold their arm
+		set_take_out(person, state, nil)
+		if car_step(person, state, me, nil) and state.phase == "out" then
+			log("take out: they get out")
+		else
+			log("take out: they couldn't be told to get out")
+		end
+	end
+end
+
+-- Put in car pressed: the hold ends and they get in its back seat; you stay outside.
+local function put_in_requests()
+	local list = put_ins
+	put_ins = {}
+	local me = player_ped()
+	for _, person in list do
+		local state = arrested[person]
+		local c = if state ~= nil then state.near_car else nil
+		if state == nil or not state.held or c == nil or me == nil or not vise.native.handle_valid(c) then
+			log("put in car: they aren't held next to your car")
+			continue
+		end
+		drop_arm(person, state, "you're putting them in your car", false)
+		state.placed = c
+		if car_step(person, state, me, c, true) and state.phase == "in" then
+			log("put in car: they get in the back; you stay outside")
+		else
+			state.placed = nil
+			log("put in car: they couldn't get in")
+		end
+	end
+end
+
 vise.events.on("police.let_go", function(p: any)
 	if type(p) ~= "table" or type(p.person) ~= "string" then
 		return
@@ -1436,6 +1889,12 @@ vise.on_tick(function()
 	if #escorts > 0 then
 		escort_requests()
 	end
+	if #put_ins > 0 then
+		put_in_requests()
+	end
+	if #take_outs > 0 then
+		take_out_requests()
+	end
 	if #uncuffs > 0 then
 		uncuff_requests()
 	end
@@ -1471,13 +1930,55 @@ vise.on_tick(function()
 					log("held person: you're getting in a vehicle; unpinned from your side")
 				elseif you ~= nil then
 					local ender = your_ender(you)
+					local ok_a, on = call("ENTITY::IS_ENTITY_ATTACHED_TO_ENTITY", "h,h->b", person, you)
 					if ender ~= nil then
 						drop_arm(person, state, ender, true)
+					elseif ok_a and on ~= true and state.pinned_at ~= nil and ticks > state.pinned_at then
+						-- Dropped: caught within 3 ticks, before they can fall far.
+						if not pin_lost(person, state, you) then
+							drop_arm(person, state, PIN_LOST .. "; couldn't lead them either", true)
+						end
+					else
+						-- Their legs: the clip starts here (never on the tick the pin turned collision
+						-- off) and changes with your pace at once, not at the next check.
+						local pace = leg_pace(you, state.leg_pace)
+						if pace ~= state.leg_pace then
+							legs(person, state, pace)
+						end
 					end
+				end
+			elseif KEEP and state.held and state.lead_pace ~= nil and vise.native.handle_valid(person) then
+				you = you or player_ped()
+				local ender = if you ~= nil then your_ender(you) else nil
+				if ender ~= nil then
+					drop_arm(person, state, ender, true) -- not dragged along a ladder or a swim
 				end
 			end
 		end
 	end
+	-- Kept at your side: each tick, the rest of the way their walk hasn't covered.
+	if KEEP then
+		local you: string? = nil
+		local mx, my, mz, fx, fy = 0, 0, 0, 0, 1
+		for person, state in arrested do
+			if state.held and state.lead_pace ~= nil and state.phase == nil and moves[person] == nil and vise.native.handle_valid(person) then
+				if you == nil then
+					you = player_ped()
+					if you == nil or vehicle_busy(you) then
+						break
+					end
+					local x, y, z = position(you)
+					local ok, a, b = call("ENTITY::GET_ENTITY_FORWARD_VECTOR", "h->v3", you)
+					if x == nil or y == nil or z == nil or not ok or type(a) ~= "number" or type(b) ~= "number" then
+						break
+					end
+					mx, my, mz, fx, fy = x, y, z, a, b
+				end
+				keep_at_side(person, state, mx, my, mz, fx, fy)
+			end
+		end
+	end
+	grip_step()
 	if ticks % CHECK_TICKS == 0 then
 		watch_camera()
 	end
@@ -1499,6 +2000,9 @@ vise.on_tick(function()
 						return
 					end
 					car, in_vehicle = player_car(me)
+					if car ~= nil then
+						my_car = car
+					end
 				end
 				if not state.checked then
 					check_cuff(person, state)

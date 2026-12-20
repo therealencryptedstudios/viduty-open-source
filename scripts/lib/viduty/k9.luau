@@ -60,6 +60,14 @@ local SEND_MAX_M = 120.0 -- a runner further than this: too far for the dog
 local BITE_M = 1.7 -- close enough to take them down
 local CHASE_EVERY = 4 -- polls between the chase task being given again
 local CHASE_POLLS = 90 -- polls (45 s) before the dog gives up
+-- Area search (2026-12-16): the dog sweeps two rings round where you stand, nose down at each
+-- point; someone hidden (the call says who: police.k9_hidden) within FOUND_M is found, and the
+-- dog stands barking at them. The call is told (police.k9_found) and they're known.
+local SEARCH_RINGS = { { r = 12.0, n = 5 }, { r = 25.0, n = 7 } }
+local FOUND_M = 10.0
+local SCENT_M = 45.0
+local SEARCH_LEG_POLLS = 16
+local SEARCH_SNIFF_POLLS = 3
 local GUARD_POLLS = 40 -- polls it guards someone it took down, if nobody cuffs them
 local BOARD_POLLS = 14 -- polls to reach the boot before it's put in anyway
 local CAR_GONE_M = 8.0 -- the car this far from the dog while it boards: put in at once
@@ -78,6 +86,7 @@ export type Ctx = {
 	show: (string) -> (),
 	emit: (string, any) -> (),
 	to_hex: (string) -> string,
+	from_hex: (string) -> string?,
 	in_car: (string) -> boolean,
 	cuffed: (string) -> boolean,
 }
@@ -202,7 +211,7 @@ function K9.new(ctx: Ctx)
 		local p = d.phase
 		return if p == "load" or p == "find" then "coming" elseif p == "heel" then "ready"
 			elseif p == "sniff" then "sniffing" elseif p == "enter" or p == "alert" then "alert"
-			elseif p == "chase" then "chasing" elseif p == "guard" then "guarding"
+			elseif p == "chase" then "chasing" elseif p == "guard" then "guarding" elseif p == "search" then "searching"
 			elseif p == "board" then "boarding" else "aboard"
 	end
 
@@ -262,6 +271,102 @@ function K9.new(ctx: Ctx)
 		ctx.line(string.format("K9: \"Police dog! Stop or I'll send the dog!\" %s is away.", d.name))
 		log(string.format("k9: %s sent after someone %.0f m away", d.name, g))
 		return true
+	end
+
+	-- Search the area round you for someone hidden.
+	function k.search(me: string): (boolean, string?)
+		if d == nil or d.phase ~= "heel" then
+			return false, if d ~= nil and d.phase ~= "gone" then "The dog is busy." else "No K9 unit on scene."
+		end
+		local x, y, z = position(me)
+		if x == nil or y == nil or z == nil then
+			return false, "The handler can't tell where to start."
+		end
+		local pts = {}
+		for _, ring in SEARCH_RINGS do
+			for i = 1, ring.n do
+				local a = (i / ring.n) * math.pi * 2
+				table.insert(pts, { x = x + math.cos(a) * ring.r, y = y + math.sin(a) * ring.r, z = z })
+			end
+		end
+		-- The scent: anyone hidden within SCENT_M of you is on the route after the first
+		-- two points (live 2026-12-16 a second suspect 15 m off the call fell between the rings).
+		local reply: any = { hidden = {} }
+		ctx.emit("police.k9_hidden", reply)
+		local scents = 0
+		for _, hex in reply.hidden do
+			local ped = ctx.from_hex(hex)
+			local hx, hy, hz = nil, nil, nil
+			if ped ~= nil then
+				hx, hy, hz = position(ped)
+			end
+			if hx ~= nil and hy ~= nil and hz ~= nil and dist(hx, hy, x, y) <= SCENT_M then
+				table.insert(pts, math.min(3, #pts + 1), { x = hx, y = hy, z = hz })
+				scents += 1
+			end
+		end
+		log(string.format("k9: %d hidden on the call, %d within %.0f m: on the route", #reply.hidden, scents, SCENT_M))
+		stop_clip()
+		d.phase, d.polls, d.pts, d.point, d.leg_polls, d.sniffing, d.target = "search", 0, pts, 1, 0, nil, nil
+		call("TASK::TASK_WANDER_IN_AREA", "h,v3,f32,f32,f32,b->", d.dog, pts[1].x, pts[1].y, pts[1].z, 1.0, 0.2, 10.0, false)
+		handler_follow(d.dog, 0.0, -3.0, 2.0)
+		ctx.line(string.format("K9: %s is searching the area. Stay back.", d.name))
+		log(string.format("k9: %s searches %d points round you", d.name, #pts))
+		return true
+	end
+
+	local function search_tick()
+		d.polls += 1
+		-- Anyone hidden near the dog: found.
+		if d.polls % 2 == 0 then
+			local reply: any = { hidden = {} }
+			ctx.emit("police.k9_hidden", reply)
+			for _, hex in reply.hidden do
+				local ped = ctx.from_hex(hex)
+				local g = if ped ~= nil then gap(d.dog, ped) else nil
+				if ped ~= nil and g ~= nil and g <= FOUND_M and alive(ped) then
+					stop_clip()
+					d.phase, d.polls, d.target, d.bit = "guard", 0, ped, false
+					call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", d.dog, ped, -1, 2.0, 3.0)
+					play("bark", true)
+					ctx.emit("police.k9_found", { person = hex })
+					ctx.notify("K9 found someone", string.format("%s found someone hiding and is barking at them.", d.name), "Found")
+					log(string.format("k9: %s found someone hidden %.0f m off", d.name, g))
+					return
+				end
+			end
+		end
+		local p = d.pts[d.point]
+		if d.sniffing ~= nil then
+			d.sniffing -= 1
+			if d.sniffing > 0 then
+				return
+			end
+			d.sniffing = nil
+			stop_clip()
+			if d.point >= #d.pts then
+				ctx.notify("K9", string.format("%s searched the area: nobody here.", d.name), "Nothing found")
+				log(string.format("k9: %s found nobody", d.name))
+				heel("search done")
+				return
+			end
+			d.point += 1
+			d.leg_polls = 0
+			p = d.pts[d.point]
+			call("TASK::TASK_WANDER_IN_AREA", "h,v3,f32,f32,f32,b->", d.dog, p.x, p.y, p.z, 1.0, 0.2, 10.0, false)
+			return
+		end
+		d.leg_polls += 1
+		local dx, dy = position(d.dog)
+		local there = dx ~= nil and dy ~= nil and dist(dx, dy, p.x, p.y) <= 2.0
+		if there or d.leg_polls >= SEARCH_LEG_POLLS then
+			call("TASK::TASK_STAND_STILL", "h,i32->", d.dog, -1)
+			play("sniff")
+			d.sniffing = SEARCH_SNIFF_POLLS
+		end
+		if d.polls % 6 == 0 then
+			handler_follow(d.dog, 0.0, -3.0, 2.0)
+		end
 	end
 
 	-- Back to the car: it rides in the boot (the unit is leaving).
@@ -543,6 +648,8 @@ function K9.new(ctx: Ctx)
 			end
 		elseif p == "sniff" then
 			sniff_tick()
+		elseif p == "search" then
+			search_tick()
 		elseif p == "enter" then
 			d.polls += 1
 			if d.polls >= ENTER_POLLS then

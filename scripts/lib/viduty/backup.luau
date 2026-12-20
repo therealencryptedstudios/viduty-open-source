@@ -71,13 +71,31 @@
 
 local Units = require("viduty/units")
 local Partner = require("viduty/partner")
-local Spikes = require("viduty/spikes")
 local Clips = require("viduty/clips")
 local SceneTraffic = require("viduty/scene_traffic")
-local K9 = require("viduty/k9")
-local Roadblock = require("viduty/roadblock")
+local Down = require("viduty/down")
 local Recovery = require("viduty/recovery")
 local ListMenu = require("viduty/listmenu")
+
+-- A part that's only needed now and then (spike strips, the roadblock, the K9 dog) is
+-- loaded and made on its first real use: VISE gives a script little memory. Until then
+-- `idle` answers for it, as the part just made would.
+local function on_first_use(make: () -> any, idle: { [string]: any }): any
+	local made: any = nil
+	return setmetatable({}, {
+		__index = function(_, key: string): any
+			if made == nil then
+				local v = idle[key]
+				if v ~= nil then
+					return v
+				end
+				made = make()
+			end
+			return made[key]
+		end,
+	})
+end
+local function nothing() end
 local RadioPanel = require("viduty/radiopanel")
 local Display = require("viduty/display")
 local Calls = require("viduty/calls")
@@ -87,11 +105,13 @@ local Settings: any = require("viduty/settings")
 local Parking = require("viduty/parking")
 local Equipment = require("viduty/equipment")
 local Util = require("viduty/util")
+local Prof = require("viduty/prof")
 
 local Backup = {}
 
 type Call = (name: string, sig: string, ...any) -> (boolean, any, any, any)
 
+local SLOW_TICK_MS = 25 -- a tick this slow is logged with what took the time (lag hunt, 2026-12-16)
 local POLL_TICKS = 30 -- the units and the scene, every half a second
 local POLL_OFFSET = 15 -- (between Dispatch's own looks)
 -- D-pad down is viDuty's on duty: a tap does what fits now (pull over the car ahead, stop
@@ -201,6 +221,25 @@ local SAY_ENGAGE = 40 -- polls (20 s) between "is engaging" lines
 -- (both traced 2026-12-14 as above; first used live with this build).
 local OFFICER_FIGHT = { 7, 17, 23, 141 }
 local OFFICER_ACCURACY = 55
+-- Gunfight tactics (2026-12-16, user: backup "dont even help u in a shootout"). Against a gun
+-- the first officer on a threat covers: UseCover (Combat::Attribute 102, RE 2026-12-09
+-- section 7) and PED::SET_PED_COMBAT_MOVEMENT defensive; each further officer flanks: runs
+-- FLANK_M out to the side of the line from you to the shooter, aiming and firing on the way
+-- (TASK::TASK_GO_TO_COORD_WHILE_AIMING_AT_ENTITY: handler traced 2026-12-16, it ends in the
+-- same task builder as the live entity version), then fights with will-advance movement.
+-- Movement values are GTA V's (0 stationary, 1 defensive, 2 will advance): traced as a plain
+-- store, the values unproven here.
+local USE_COVER = 102
+local MOVE_DEFENSIVE, MOVE_ADVANCE = 1, 2
+local FLANK_M = 12.0
+local FLANK_SHORT_M = 6.0 -- the flank point is this much short of the shooter, on your side
+local FLANK_POLLS = 16 -- 8 s to get there, then the fight anyway
+local FLANK_REACH_M = 3.0
+local FLANK_SHOOT = 1 -- (the taser's TASE_SHOOT cell: fire on the move)
+local CALLOUT_GAP = 16 -- polls (8 s) between shooter call-outs
+-- Shot at with nobody coming: a patrol unit Code 3 on its own (settings.backup_auto_shots).
+local AUTO_SHOTS_M = 45.0
+local AUTO_SHOTS_GAP = 600 -- polls (5 min) between automatic requests
 -- A car chase: a unit that stopped by the fleeing car gets back in when the car is this
 -- fast again and this far from it.
 local RUNNER_GO_V = 4.0
@@ -282,6 +321,10 @@ local KINDS: { [string]: Kind } = {
 		why_full = "Both marked-response sedans are assigned.", signs = { "Charles-11", "Charles-14" }, clips = {} },
 	traffic = { key = "traffic", job = "backup", what = "Traffic unit", row = "Traffic unit", full = "Traffic unit: on call",
 		why_full = "The traffic unit is already assigned.", signs = { "Traffic-14" }, clips = {} },
+	-- The patrol sergeant (2026-12-16): comes Code 2 in an unmarked car, looks the scene over,
+	-- says what fits (more units on a threat; signs off a call), then clears.
+	supervisor = { key = "supervisor", job = "backup", what = "Supervisor", row = "Supervisor to the scene", full = "Supervisor: on scene",
+		why_full = "The sergeant is already with you or on the way.", signs = { "Sergeant-4" }, clips = {} },
 	unmarked = { key = "unmarked", job = "backup", what = "Unmarked unit", row = "Unmarked unit", full = "Unmarked unit: on call",
 		why_full = "The unmarked unit is already assigned.", signs = { "Victor-21" }, clips = {} },
 	transport = { key = "transport", job = "transport", what = "Prisoner transport", row = "Prisoner transport",
@@ -385,6 +428,9 @@ function Backup.new(ctx: Ctx)
 	local units = Units.new({ call = call, log = log, vise = vise, ped_type = ctx.ped_type })
 	units.arm = Settings.backup_arm ~= false
 	units.chase_task = Settings.backup_chase_task ~= false
+	units.chase_brain = Settings.pursuit_unit_brain ~= false
+	units.pit = Settings.pursuit_unit_pit ~= false
+	units.tools = Settings.pursuit_unit_tools ~= false
 	local valid, position, dist = units.valid, units.position, units.dist
 	-- The radio's menu: the panel, or the game's list when the panel can't be drawn.
 	local panel = RadioPanel.new({ call = call, log = log, vise = vise })
@@ -443,6 +489,50 @@ function Backup.new(ctx: Ctx)
 	-- to once, not again; fight_poll: the last poll someone was a threat; stop_scene: the car
 	-- a chase stopped at; our_pick: the officers are pressing a stop's row (not you).
 	local TK: any = { held = {}, fired_poll = -1000, keepers = {}, refused_n = {}, spots = {}, ever_threat = {}, tended = {}, fight_poll = -1000, stop_scene = nil, our_pick = false, by_officer = {} }
+	-- The officers' brain (officer_brain.luau, 2026-12-16): a call's suspects (book: armed,
+	-- surrendered), when you last dealt with each person (seen), your orders (mine), where each
+	-- was a poll ago (last), since when they've given up (since), who was frisked; the plan.
+	TK.brain, TK.book, TK.seen, TK.mine, TK.last, TK.since, TK.frisked = require("viduty/officer_brain"), {}, {}, {}, {}, {}, {}
+	TK.plan, TK.on, TK.bp_at, TK.armed_guess, TK.victim = {}, false, -1, {}, nil
+	-- Hand-over (user 2026-12-16: units took over too fast): someone you've dealt with this call
+	-- (claimed) is covered, not cuffed, till you hand them over (handed): a tap of D-pad down,
+	-- or the radio's "Units: take over" row. TK.waiting: those being covered for you now.
+	TK.claimed, TK.handed, TK.waiting, TK.tipped = {}, {}, {}, {}
+	-- Lag hunt (2026-12-16): a tick that takes SLOW_TICK_MS or more is logged with what took
+	-- the time (TK.lap after each part of tick_body; units.slow_steps inside the units).
+	TK.laps, TK.lap_t, TK.brain_ms, TK.slow_said = {}, nil, 0, -100000
+	function TK.clock(): number?
+		local ok, st = pcall(function() return vise.stats() end)
+		return if ok and type(st) == "table" and type(st.uptime_ms) == "number" then st.uptime_ms else nil
+	end
+	-- 2026-12-19: laps are also pieces of viduty.luau's cost lines ("backup <lap>"), timed on
+	-- VISE's fine clock when it is there (Prof.now; vise.stats made a table each lap).
+	function TK.timer_ms(): number?
+		if Prof.on() then
+			return Prof.now()
+		end
+		return TK.clock()
+	end
+	local lap_keys: { [string]: string } = {}
+	function TK.lap(name: string)
+		if TK.lap_t == nil then
+			return
+		end
+		local t = TK.timer_ms()
+		if t ~= nil then
+			local dt = t - TK.lap_t
+			if dt >= 0.5 then
+				table.insert(TK.laps, { name, dt })
+			end
+			local key = lap_keys[name]
+			if key == nil then
+				key = "backup " .. name
+				lap_keys[name] = key
+			end
+			Prof.piece(key, dt)
+			TK.lap_t = t
+		end
+	end
 	function TK.td_unit_busy(u: Units.Unit): boolean
 		for _, td in takedowns do
 			if td.u == u then
@@ -466,6 +556,7 @@ function Backup.new(ctx: Ctx)
 	local want_row: number? = nil
 	local want_wait = 0 -- ticks before that
 	local want_age = 0
+	local want_from_list = false -- the radio key closed the talk list for this page
 	local other_list = false -- the talk list is up
 	local computer_open = false -- the police computer is up
 	local available_for_calls = true
@@ -521,12 +612,18 @@ function Backup.new(ctx: Ctx)
 		end
 	end
 
-	local spikes = Spikes.new({ call = call, log = log, vise = vise, valid = valid, position = position,
-		line = function(text: string) line(text) end })
-	local roadblock = Roadblock.new({ call = call, log = log, vise = vise, valid = valid, position = position,
-		line = function(text: string) line(text) end,
-		emit = function(name: string, p: any) vise.events.emit(name, p) end,
-		to_hex = to_hex })
+	local spikes = on_first_use(function()
+		return require("viduty/spikes").new({ call = call, log = log, vise = vise, valid = valid, position = position,
+			line = function(text: string) line(text) end })
+	end, { state = function() return "none" end, busy = function() return false end,
+		clear = nothing, tick = nothing, poll = nothing })
+	local roadblock = on_first_use(function()
+		return require("viduty/roadblock").new({ call = call, log = log, vise = vise, valid = valid, position = position,
+			line = function(text: string) line(text) end,
+			emit = function(name: string, p: any) vise.events.emit(name, p) end,
+			to_hex = to_hex })
+	end, { state = function() return "none" end, busy = function() return false end,
+		held = function() return false end, clear = nothing, poll = nothing })
 
 	local function alive(p: string?): boolean
 		if not valid(p) then
@@ -540,8 +637,13 @@ function Backup.new(ctx: Ctx)
 		return u ~= nil and u.phase ~= "gone" and u.phase ~= "leaving"
 	end
 
+	-- Officer down (down.luau): made on the first tick on duty (it needs request()).
+	local officer_down: any = nil
+	local officer_down_ms: number? = nil
+	local officer_down_aided = false -- an officer's first aid on you is over
+
 	-- The K9 unit's dog (k9.luau).
-	local k9 = K9.new({ call = call, log = log, vise = vise, valid = valid, alive = alive, position = position,
+	local k9 = on_first_use(function() return require("viduty/k9").new({ call = call, log = log, vise = vise, valid = valid, alive = alive, position = position,
 		line = function(text: string) line(text) end,
 		notify = function(title: string, body: string, short: string?)
 			vise.events.emit("police.notify", { title = title, body = body, kind = "call", short = short })
@@ -556,12 +658,14 @@ function Backup.new(ctx: Ctx)
 		end,
 		emit = function(name: string, p: any) vise.events.emit(name, p) end,
 		to_hex = to_hex,
+		from_hex = from_hex,
 		in_car = function(ped: string): boolean
 			local ok, yes = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", ped, false, true, false) -- (as arrest.luau)
 			return ok and yes == true
 		end,
 		cuffed = function(ped: string): boolean return cuffed[ped] == true end,
-	})
+	}) end, { name = function() return nil end, state = function() return nil end,
+		aboard = function() return true end, clear = nothing, poll = nothing })
 
 	-- One of the game's police lines from `ped`: their own voice when `own`
 	-- (and the game has the line for it), else the police voice.
@@ -632,7 +736,7 @@ function Backup.new(ctx: Ctx)
 	end
 	-- Threats (see THREAT_M). by[person] = { at = the poll first seen, hot = the poll they
 	-- last shot or fought, gun = they've had a gun out, why }; list = the same people.
-	local threat: any = { by = {}, list = {}, said = -1000, engaged = false }
+	local threat: any = { by = {}, list = {}, said = -1000, engaged = false, called = -1000 }
 	local function threat_drop(p: string, why: string)
 		if threat.by[p] ~= nil then
 			threat.by[p] = nil
@@ -657,6 +761,7 @@ function Backup.new(ctx: Ctx)
 		end
 		if who ~= nil and not cuffed[who] then
 			set_subject(who, "stop")
+			TK.mine[who] = polls -- (yours for a few seconds: the officers' brain)
 			-- On the ground (duty.luau's ground flag): the officers cuff them if you don't.
 			if type(p) == "table" and p.ground == true and down[who] == nil then
 				down[who] = { at = polls, shot = false, cuff = true }
@@ -674,7 +779,7 @@ function Backup.new(ctx: Ctx)
 		-- (Off when they step out too: the stop and its car stay the K9's until it ends.)
 	end)
 	-- You fired (presence.luau): the officers look for anyone you hit for a minute.
-	events.on("police.you_fired", function(_p: any)
+	on_local("police.you_fired", function(_p: any)
 		TK.fired_poll = polls
 	end)
 	events.on("police.resist", function(p: any)
@@ -736,6 +841,52 @@ function Backup.new(ctx: Ctx)
 			end
 		end)
 	end
+	-- A call's people (callkit.luau): its suspects and victim, who gave up, what they carry.
+	on_local("police.call_person", function(p: any)
+		local who = person_of(p)
+		if who ~= nil and type(p) == "table" and p.role == "suspect" then
+			TK.book[who] = if p.on == true then (TK.book[who] or { armed = false }) else nil
+		end
+	end)
+	on_local("police.profile", function(p: any)
+		local who = person_of(p)
+		if who ~= nil and type(p) == "table" and (p.kit == true or p.raid_suspect == true) then
+			local b = TK.book[who] or { armed = false }
+			TK.book[who] = b
+			b.armed = b.armed or p.find == "a pistol" or p.find == "a knife"
+		end
+	end)
+	on_local("police.surrender", function(p: any)
+		local who = person_of(p)
+		if who ~= nil then
+			local b = TK.book[who] or { armed = false }
+			TK.book[who] = b
+			b.surrendered = b.surrendered or polls
+		end
+	end)
+	on_local("police.victim", function(p: any)
+		local who = person_of(p)
+		if who ~= nil then
+			TK.victim = { p = who, checked = false }
+		end
+	end)
+	on_local("police.frisk", function(p: any)
+		local who = person_of(p)
+		if who ~= nil then
+			TK.frisked[who] = true
+		end
+	end)
+	on_local("police.call_end", function(_p: any)
+		table.clear(TK.claimed)
+		table.clear(TK.handed)
+		table.clear(TK.waiting)
+		table.clear(TK.tipped)
+		table.clear(TK.book)
+		table.clear(TK.since)
+		table.clear(TK.mine)
+		table.clear(TK.last)
+		TK.victim = nil
+	end)
 	-- A high-risk command an officer gives (traffic.luau's say with by): in their voice.
 	on_local("police.officer_say", function(p: any)
 		if type(p) ~= "table" or type(p.by) ~= "string" or type(p.line) ~= "string" then
@@ -974,8 +1125,26 @@ function Backup.new(ctx: Ctx)
 	on_local("police.computer_state", function(p: any)
 		computer_open = type(p) == "table" and p.open == true
 	end)
-	events.on("police.hint_state", function(p: any)
+	on_local("police.hint_state", function(p: any)
 		hint_up = type(p) == "table" and p.up == true
+	end)
+	-- A crash call's wreck coned off (scene.luau, crash_kit.luau): the traffic coming up to it
+	-- is held back, as at a stopped car (scene_traffic.luau); {on = false} ends it.
+	events.on("police.scene_traffic", function(p: any)
+		if type(p) ~= "table" then return end
+		if p.on == true and type(p.car) == "string" and Settings.scene_traffic ~= false then
+			local car = from_hex(p.car)
+			if car ~= nil and valid(car) then
+				local cx, cy = position(car)
+				if cx ~= nil and cy ~= nil then
+					TK.tscene = { car = car, x = cx, y = cy, polls = 0 }
+					log("scene traffic: held at a wreck")
+				end
+			end
+		elseif p.on == false and TK.tscene ~= nil then
+			TK.tscene = nil
+			TK.traffic.clear("the wreck is cleared")
+		end
 	end)
 	local asked: any = nil -- police.backup_ask, done on the next tick (it needs the radio's functions)
 	events.on("police.backup_ask", function(p: any)
@@ -1450,7 +1619,7 @@ function Backup.new(ctx: Ctx)
 			or (key == "unmarked" and Settings.backup_unmarked_unit == false) then
 			return false
 		end
-		if key == "unmarked" or key == "tow" or key == "coroner" then
+		if key == "unmarked" or key == "tow" or key == "coroner" or key == "supervisor" then
 			code3 = false
 		end
 		local k = KINDS[key]
@@ -1461,7 +1630,7 @@ function Backup.new(ctx: Ctx)
 			return false
 		end
 		-- A spike strip: only in a car chase, one at a time, on a road ahead of the runner.
-		local spike_plan: Spikes.Plan? = nil
+		local spike_plan: any = nil
 		local runner = units.chase_car()
 		if key == "spikes" then
 			if not pursuit or runner == nil or not valid(runner) then
@@ -1480,7 +1649,7 @@ function Backup.new(ctx: Ctx)
 			end
 		end
 		-- A roadblock: only in a car chase, one at a time, two units across the runner's road ahead.
-		local block_plan: Spikes.Plan? = nil
+		local block_plan: any = nil
 		if key == "roadblock" then
 			if not pursuit or runner == nil or not valid(runner) or subject == nil then
 				line("Roadblocks are for a car chase.")
@@ -1559,8 +1728,11 @@ function Backup.new(ctx: Ctx)
 			spec.crew_alt = alt
 			data.agency = if ag ~= nil then ag.key else nil
 			voices_of(ag)
-			if key == "unmarked" then
+			if key == "unmarked" or key == "supervisor" then
 				spec.car_model, spec.preset, spec.look = Units.POLICE_CAR, nil, nil
+				if key == "supervisor" then
+					spec.crew_models, spec.seats, spec.crew_alt = { m[1] }, { -1 }, nil
+				end
 			elseif key == "suv" then
 				spec.car_model, spec.preset, spec.look = "0xAB8A9425D879B1C4", 0x38332F67, nil -- vise-validate: model-hash (montagne)
 				spec.guns = { "officer", "shotgun" } -- the SUV's passenger carries the shotgun
@@ -1734,6 +1906,47 @@ function Backup.new(ctx: Ctx)
 		log("major response: no unit of it is left, it can be asked for again")
 	end
 
+	-- The chase brain's jobs on the radio (unit_chase_brain.luau): a unit says what it's
+	-- doing when it takes on a job worth hearing; one line at most every JOB_LINE_S, and a
+	-- unit's same job not again within JOB_SAME_S.
+	local JOB_LINE_S, JOB_SAME_S = 4.0, 20.0
+	local JOB_WORDS: { [string]: string } = {
+		primary = "%s: I've got the eyeball.",
+		parallel = "%s: Taking the parallel.",
+		cutoff = "%s: I'm ahead of them, cutting them off.",
+		pit = "%s: Lining up a PIT.",
+		pit_done = "%s: PIT successful, they've spun out!",
+	}
+	local job_line_at = -math.huge
+	local job_said: { [string]: number } = {}
+	units.on_job = function(name: string, job: string, _why: string)
+		local words = JOB_WORDS[job]
+		if words == nil or not pursuit then
+			return
+		end
+		local now = (TK.clock() or 0) / 1000
+		local key = name .. "/" .. job
+		if now - job_line_at < JOB_LINE_S and job ~= "pit_done" then
+			return
+		end
+		if job_said[key] ~= nil and now - job_said[key] < JOB_SAME_S then
+			return
+		end
+		job_line_at, job_said[key] = now, now
+		line(string.format(words, name))
+	end
+	units.on_ask = function(kind: string): boolean
+		if not pursuit or (kind == "spikes" and Settings.backup_spikes == false) then
+			return false
+		end
+		local ok_me, me = call("PLAYER::PLAYER_PED_ID", "->h")
+		if not ok_me or not valid(me) then
+			return false
+		end
+		line(if kind == "spikes" then "Units: Requesting spike strips ahead of the suspect." else "Units: Requesting a roadblock ahead of the suspect.")
+		return request(me, kind)
+	end
+
 	local function request_raid_response(me: string)
 		sync_raid_response()
 		if raid_id == nil or raid_units_sent then return end
@@ -1886,6 +2099,8 @@ function Backup.new(ctx: Ctx)
 			table.insert(rows, { key = "k9_send", words = "K9: send the dog", off = not ready, why = "The dog is busy.", k9 = true,
 				sub = name .. " runs them down and holds them for the cuffs." })
 		end
+		table.insert(rows, { key = "k9_search", words = "K9: search the area", off = state ~= "ready", why = "The dog is busy.", k9 = true,
+			sub = name .. " sweeps the ground round you for anyone hiding." })
 	end
 
 	-- A K9 job: "k9_sniff" (the stopped car) or "k9_send" (after the one running or fighting).
@@ -1901,6 +2116,12 @@ function Backup.new(ctx: Ctx)
 			ok, why = false, "Nobody to send the dog after."
 			if subject ~= nil and (how == "flee" or how == "fight") then
 				ok, why = k9.send(subject)
+			end
+		elseif what == "k9_search" then
+			local ok_me, me = call("PLAYER::PLAYER_PED_ID", "->h")
+			ok, why = false, "The handler can't tell where you are."
+			if ok_me and type(me) == "string" then
+				ok, why = k9.search(me)
 			end
 		end
 		if not ok then
@@ -1975,7 +2196,7 @@ function Backup.new(ctx: Ctx)
 					off = full, why = k.why_full })
 			end
 		end
-		for _, key in { "k9", "suv", "response", "fire" } do
+		for _, key in { "supervisor", "k9", "suv", "response", "fire" } do
 			local k = KINDS[key]
 			local full = free_sign(k) == nil
 			table.insert(rows, { key = "ask", kind = key, words = if full then k.full else k.row, off = full, why = k.why_full })
@@ -1989,11 +2210,13 @@ function Backup.new(ctx: Ctx)
 			local name = units.intercept_name()
 			table.insert(rows, { key = "intercept", words = if name then "Cancel intercept: " .. name else "Send a unit ahead" })
 		end
-		if raid_id ~= nil then
-			sync_raid_response()
+		if raid_id ~= nil or pursuit or call_on ~= nil or next(runners) ~= nil then
 			local air = KINDS.air
 			local airborne = free_sign(air) == nil
 			table.insert(rows, { key = "ask", kind = "air", words = if airborne then air.full else air.row, off = airborne, why = air.why_full })
+		end
+		if raid_id ~= nil then
+			sync_raid_response()
 			table.insert(rows, { key = "raid_response", words = if not raid_units_sent then "Request major response" else "Major response assigned",
 				off = raid_units_sent, why = "Dispatch has assigned the major response." })
 		end
@@ -2027,7 +2250,9 @@ function Backup.new(ctx: Ctx)
 			number = variant_page
 		else
 			for _, key in Calls.ORDER do
-				table.insert(choices, { key = "scenario_variants", kind = key, words = Calls.KINDS[key].title })
+				if Calls.ENABLED[key] then -- (the calls remake: only remade calls)
+					table.insert(choices, { key = "scenario_variants", kind = key, words = Calls.KINDS[key].title })
+				end
 			end
 			if ctx.bank_bolo_ready and ctx.bank_bolo_ready() then
 				table.insert(choices, { key = "scenario_variants", kind = "bank_bolo", words = Calls.KINDS.bank_bolo.title })
@@ -2053,6 +2278,9 @@ function Backup.new(ctx: Ctx)
 	local function main_rows(me: string, quiet: boolean?): ({ ListMenu.Row }, number)
 		local rows: { ListMenu.Row } = {}
 		local first = 1
+		if #TK.waiting > 0 then -- first and highlighted while units cover someone for you
+			table.insert(rows, { key = "takeover", words = "Units: take over the suspect" })
+		end
 		local on_call = 0
 		for _, u in active do
 			if going(u) then
@@ -2162,6 +2390,11 @@ function Backup.new(ctx: Ctx)
 	local function strip_rows(me: string): ({ ListMenu.Row }, number)
 		local rows: { ListMenu.Row } = {}
 		local first = 0
+		if #TK.waiting > 0 then
+			table.insert(rows, { key = "takeover", words = "Units: take over the suspect", icon = ICON.patrol, glyph = "crew", label = "Take over",
+				status = "Covering", head = "Hand them over", sub = "The officers covering them cuff them and take them." })
+			first = 1
+		end
 		local resp = if code3 then "Code 3: lights and siren." else "Code 2: no lights, no siren."
 		if offer_on ~= nil then
 			table.insert(rows, { key = "call_accept", words = "Accept call: " .. offer_on, icon = ICON.call, glyph = "call", label = "Answer call",
@@ -2661,7 +2894,7 @@ function Backup.new(ctx: Ctx)
 		menu.close(row.words)
 		if row.key == "ask" then
 			request(me, row.kind)
-		elseif row.key == "k9_sniff" or row.key == "k9_send" then
+		elseif row.key == "k9_sniff" or row.key == "k9_send" or row.key == "k9_search" then
 			k9_do(row.key)
 		elseif row.key == "checkpoint" then
 			vise.events.emit("police.checkpoint", { on = not checkpoint_on })
@@ -2712,6 +2945,8 @@ function Backup.new(ctx: Ctx)
 			vise.events.emit("police.request_scenario", { kind = row.kind, variant = row.variant })
 		elseif row.key == "code4" then
 			vise.events.emit("police.code4_ask", {})
+		elseif row.key == "takeover" then
+			TK.hand_over("the radio")
 		elseif row.key == "computer" then
 			vise.events.emit("police.computer", { open = true, by = "radio" })
 		elseif row.key == "off_duty" then
@@ -2727,6 +2962,12 @@ function Backup.new(ctx: Ctx)
 		if menu.is_open() then
 			menu.close("the radio again")
 			want_page = nil
+		elseif other_list and by == RADIO_KEY then
+			-- The key (F5): the talk list goes (police.talk_away; it says closed at once)
+			-- and the radio opens next. A list that stays (they're mid-sentence): a line.
+			vise.events.emit("police.talk_away", { why = "the radio" })
+			want_page, want_row, want_wait, want_age = "main", nil, LIST_GAP, 0
+			want_from_list = true
 		elseif other_list then
 			line("Close the list first, then the radio.")
 		elseif computer_open then
@@ -2776,6 +3017,8 @@ function Backup.new(ctx: Ctx)
 		if wants ~= nil and wants ~= "pull_over" then
 			log("D-pad down tap: the traffic stop (" .. wants .. ")")
 			vise.events.emit("police.traffic_press", { by = "D-pad down" })
+		elseif TK.hand_over("D-pad down") then
+			-- (the units take over the people they cover for you)
 		elseif offer_on ~= nil then
 			local t = ms_now()
 			if t - tap_line_at >= TAP_LINE_MS then
@@ -2853,8 +3096,9 @@ function Backup.new(ctx: Ctx)
 		if down_by == nil and menu.in_place and menu.is_open() and menu.held("down") then
 			down_by = "radio panel"
 		end
-		if computer_open or menu.is_open() or want_page ~= nil then
-			-- The computer's own d-pad, or d-pad down moving the list: not a tap.
+		if other_list or computer_open or menu.is_open() or want_page ~= nil then
+			-- The computer's own d-pad, or d-pad down moving a list (the talk list too:
+			-- arrow keys read as d-pad down, and two of them called the radio): not a tap.
 			taps.reset()
 			swallow = swallow or down_by ~= nil
 			return
@@ -2891,7 +3135,12 @@ function Backup.new(ctx: Ctx)
 				want_wait -= 1
 			elseif other_list or computer_open then
 				want_page = nil
+				if want_from_list and other_list then
+					line("Close the list first, then the radio.")
+				end
+				want_from_list = false
 			elseif menu.in_place then
+				want_from_list = false
 				-- the panel takes no A, so a hint box isn't in its way
 				local which, row = want_page, want_row
 				want_page, want_row = nil, nil
@@ -2955,6 +3204,7 @@ function Backup.new(ctx: Ctx)
 		end
 		call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", o, ALWAYS_FLEE, false)
 		call("PED::SET_PED_FLEE_ATTRIBUTES", "h,i32,b->", o, NEVER_FLEE, true)
+		call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", o, USE_COVER, true)
 		if Settings.backup_combat_tune ~= false then
 			if not threat.tuned then
 				threat.tuned = true
@@ -2963,6 +3213,67 @@ function Backup.new(ctx: Ctx)
 			call("PED::SET_PED_COMBAT_ABILITY", "h,i32->", o, 2)
 			call("PED::SET_PED_ACCURACY", "h,i32->", o, OFFICER_ACCURACY)
 		end
+	end
+
+	-- Where `who` is from you, in words: "your left, 30 m".
+	local function from_you(me: string, who: string): string?
+		local mx, my = position(me)
+		local wx, wy = position(who)
+		if mx == nil or my == nil or wx == nil or wy == nil then
+			return nil
+		end
+		local _, hd = call("ENTITY::GET_ENTITY_HEADING", "h->f32", me)
+		local bearing = math.deg(math.atan2(-(wx - mx), wy - my))
+		local rel = ((bearing - (if type(hd) == "number" then hd else 0)) + 540) % 360 - 180
+		local side = if math.abs(rel) <= 45 then "ahead of you"
+			elseif math.abs(rel) >= 135 then "behind you"
+			elseif rel > 0 then "your left" else "your right"
+		return string.format("%s, %d m", side, math.floor(dist(mx, my, wx, wy) + 0.5))
+	end
+
+	-- An officer sent at a shooter: the first covers, the rest flank. True when this one is
+	-- flanking (its fight starts once there).
+	local function gunfight_role(u: Units.Unit, i: number, o: string, who: string, t: any, me: string): boolean
+		local by = threat.by[who]
+		by.fighters = by.fighters or {}
+		if by.fighters[o] == nil then
+			by.n = (by.n or 0) + 1
+			by.fighters[o] = by.n
+		end
+		local n = by.fighters[o]
+		if polls - threat.called >= CALLOUT_GAP then
+			local where = from_you(me, who)
+			if where ~= nil then
+				threat.called = polls
+				line(string.format("%s: Shots fired! Shooter %s.", u.name, where))
+			end
+		end
+		if n == 1 then
+			call("PED::SET_PED_COMBAT_MOVEMENT", "h,i32->", o, MOVE_DEFENSIVE)
+			log(string.format("backup %s officer %d: covering (from cover, defensive)", u.name, i))
+			return false
+		end
+		local mx, my = position(me)
+		local wx, wy, wz = position(who)
+		if mx == nil or my == nil or wx == nil or wy == nil or wz == nil then
+			return false
+		end
+		local len = math.max(dist(mx, my, wx, wy), 0.1)
+		local dx, dy = (wx - mx) / len, (wy - my) / len
+		local side = if n % 2 == 0 then 1 else -1
+		local fx = wx - dx * FLANK_SHORT_M - dy * side * FLANK_M
+		local fy = wy - dy * FLANK_SHORT_M + dx * side * FLANK_M
+		call("TASK::TASK_GO_TO_COORD_WHILE_AIMING_AT_ENTITY", "h,v3,h,f32,f32,i32,i32,u32,h->", o, fx, fy, wz, who,
+			TASE_RUN_V, 1.5, FLANK_SHOOT, 0, FULL_AUTO, EMPTY_HANDLE)
+		-- Time to get there: at least FLANK_POLLS, else running at ~4 m/s with some to spare
+		-- (live 2026-12-16 an officer 50 m off ran out of 8 s).
+		local ox, oy = position(o)
+		local run_polls = if ox ~= nil and oy ~= nil then math.ceil(dist(ox, oy, fx, fy) / 2) + 6 else 0
+		t.flank = { x = fx, y = fy, until_poll = u.polls + math.max(FLANK_POLLS, run_polls) }
+		local words = if side > 0 then "left" else "right"
+		line(string.format("%s: Flanking %s.", u.name, words))
+		log(string.format("backup %s officer %d: flanking %s of the shooter (%.0f, %.0f)", u.name, i, words, fx, fy))
+		return true
 	end
 
 	-- Backup on scene: each officer's job this poll. `lead`: the first unit
@@ -3011,6 +3322,7 @@ function Backup.new(ctx: Ctx)
 		end
 		-- Your gun is out: with nobody to deal with, the officers by you draw theirs too.
 		local _, you_armed = call("WEAPON::IS_PED_ARMED", "h,i32->b", me, GUN)
+		local brain = TK.on and not u.data.at_runner -- (the officers' brain picks the jobs)
 		local counts = if #threat.list > 0 then threat_counts() else {}
 		-- Officers (of every unit) already running down each runner.
 		local run_counts: { [string]: number } = {}
@@ -3041,6 +3353,19 @@ function Backup.new(ctx: Ctx)
 			tasks[i] = t
 			-- Their job, who they go to, how near they stop.
 			local job, who, stop = "with_you", me, 2.5 + i
+			local spot_x, spot_y = 0.0, 0.0
+			if brain then
+				-- The officers' brain's pick (TK.plan); not on foot yet: nothing.
+				local bj = TK.plan[o]
+				if bj == nil then
+					continue
+				end
+				local bjob, bwho, bstop, bx, by = TK.brain_job(u, i, o :: string, t, bj, me, lead, you_armed == true)
+				if bjob == nil then
+					continue
+				end
+				job, who, stop, spot_x, spot_y = bjob, bwho, bstop, bx or 0.0, by or 0.0
+			else
 			-- A threat comes first (but the officer holding your prisoner stays with them).
 			local danger: string? = nil
 			if #threat.list > 0 and not (mode == "guard" and lead and i == 1) then
@@ -3125,6 +3450,7 @@ function Backup.new(ctx: Ctx)
 					t.keep = nil
 				end
 			end
+			end -- (not the brain)
 			local wx, wy = position(who)
 			local ox, oy = position(o)
 			if wx == nil or wy == nil or ox == nil or oy == nil then
@@ -3133,7 +3459,7 @@ function Backup.new(ctx: Ctx)
 			local d = dist(ox, oy, wx, wy)
 			-- No gun of their own (the log's "guns ... after the give" lines say what the game
 			-- gave them): they cover the person instead, close by, and say so.
-			if (job == "aim" or job == "hold") and not units.has_gun(u, i) then
+			if (job == "aim" or job == "hold" or job == "hold_at") and not units.has_gun(u, i) then
 				job, stop = "cover", if high_risk then 4.0 + i else 2.5 + i
 				if t.unarmed == nil then
 					t.unarmed = true
@@ -3160,7 +3486,22 @@ function Backup.new(ctx: Ctx)
 				put_away(o :: string)
 			end
 			local woman = WOMEN[string.upper(u.crew_models[i])]
-			if job == "engage" then
+			if job ~= "engage" and t.flank ~= nil then
+				t.flank = nil
+			end
+			if job == "engage" and not changed and t.flank ~= nil then
+				-- Flanking: there (or out of time) -> the fight.
+				local f = t.flank
+				local ox, oy = position(o :: string)
+				if u.polls >= f.until_poll or (ox ~= nil and oy ~= nil and dist(ox, oy, f.x, f.y) <= FLANK_REACH_M) then
+					t.flank = nil
+					call("PED::SET_PED_COMBAT_MOVEMENT", "h,i32->", o, MOVE_ADVANCE)
+					call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, who, 0, 0, 0, 0)
+					t.at = u.polls
+					log(string.format("backup %s officer %d: flanked (%s): into the fight", u.name, i,
+						if u.polls >= f.until_poll then "out of time" else "in place"))
+				end
+			elseif job == "engage" then
 				-- The game's own fight, with what the threat has: their gun against a gun, fists
 				-- against fists. Given again when the game dropped it.
 				local again = false
@@ -3180,7 +3521,13 @@ function Backup.new(ctx: Ctx)
 						put_away(o :: string)
 						call("PED::SET_PED_COMBAT_ATTRIBUTES", "h,i32,b->", o, PREFER_MELEE, true)
 					end
-					call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, who, 0, 0, 0, 0)
+					local flanking = false
+					if gun and changed then
+						flanking = gunfight_role(u, i, o :: string, who, t, me)
+					end
+					if not flanking then
+						call("TASK::TASK_COMBAT_PED", "h,h,u32,i32,i32,i32->", o, who, 0, 0, 0, 0)
+					end
 					t.at = u.polls
 					if changed then
 						speak(o, "fight", true, woman)
@@ -3312,6 +3659,28 @@ function Backup.new(ctx: Ctx)
 					end
 					speak(o, "aim", true, woman)
 				end
+			elseif job == "hold_at" or job == "cut_off" then
+				-- The brain's spot: a gun on an armed suspect from off your line of fire, or the
+				-- point ahead of a runner; given again when it moves.
+				local moved = t.hx == nil or dist(t.hx, t.hy, spot_x, spot_y) > (if job == "cut_off" then 1.5 else 2.5)
+				if changed or moved then
+					if job == "hold_at" then
+						units.draw(o :: string)
+					elseif changed then
+						put_away(o :: string)
+					end
+					local _, _, wz = position(who)
+					call("TASK::TASK_GO_TO_COORD_WHILE_AIMING_AT_ENTITY", "h,v3,h,f32,f32,i32,i32,u32,h->", o, spot_x, spot_y, wz or 0.0, who,
+						if job == "cut_off" or d > 12 then TASE_RUN_V else 1.0, 1.0, 0, 0, FULL_AUTO, EMPTY_HANDLE)
+					t.hx, t.hy = spot_x, spot_y
+					if changed then
+						speak(o, if job == "hold_at" then "aim" else "chase", true, woman)
+					end
+				end
+			elseif job == "cuff" then
+				TK.cuff_go(u, i, o :: string, t, who, d, changed, woman)
+			elseif job == "victim" then
+				TK.victim_go(u, o :: string, t, who, d, changed, woman)
 			elseif job == "fight" then
 				if changed then
 					-- Fists against fists; their gun against a gun.
@@ -3361,6 +3730,27 @@ function Backup.new(ctx: Ctx)
 	end
 
 	-- A unit that got to you: out, and said. `again`: what's said when it has been with you before.
+	-- The sergeant's word on arrival (KINDS.supervisor).
+	function TK.sup_says(u: Units.Unit, me: string)
+		local n = 0
+		for _, o in active do
+			if o ~= u and going(o) then n += 1 end
+		end
+		if #threat.list > 0 then
+			line(u.name .. ": I'm here. Hold your positions, I'm getting more units in.")
+			request(me, "patrol", true, nil, nil, true)
+			u.data.sup_threat = true
+		elseif call_on ~= nil then
+			line(u.name .. ": What've we got? " .. (if n > 0 then "Good, you've got cover. " else "")
+				.. "Carry on, I'll take the scene log.")
+			vise.events.emit("police.supervisor", { on_call = true })
+		else
+			line(u.name .. ": Just checking in. All quiet? Stay safe out there.")
+		end
+		log(string.format("backup: %s on scene: %d other unit(s), %d threat(s), a call %s", u.name, n, #threat.list,
+			tostring(call_on ~= nil)))
+	end
+
 	local function on_scene(u: Units.Unit, words: string, again: string?)
 		local d = u.data
 		units.out(u)
@@ -3379,6 +3769,326 @@ function Backup.new(ctx: Ctx)
 		for _, o in active do
 			if o.kind == "backup" and o.phase == "there" then
 				return o == u
+			end
+		end
+		return false
+	end
+
+	-- The officers' brain (officer_brain.luau): one person as it sees them, or nil.
+	function TK.brain_suspect(p: string, mx: number, my: number): any?
+		if not valid(p) or not alive(p) or taken[p] or in_car[p] then
+			TK.since[p] = nil
+			return nil
+		end
+		local px, py = position(p)
+		if px == nil or py == nil or dist(px, py, mx, my) > THREAT_FAR_M then
+			return nil
+		end
+		local _, riding = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", p, false, true, false)
+		if riding == true then
+			return nil -- in a car: the chase's (or the transport's)
+		end
+		local lp = TK.last[p]
+		TK.last[p] = { x = px, y = py, at = polls }
+		local vx, vy = 0.0, 0.0
+		if lp ~= nil and lp.at == polls - 1 then
+			vx, vy = (px - lp.x) * 2, (py - lp.y) * 2 -- (a poll is half a second)
+		end
+		local b = TK.book[p]
+		local tt = threat.by[p]
+		-- Yours: you're right by them, or ordered them a moment ago (aiming alone isn't: user rule).
+		-- (Not someone an officer put down: theirs to cuff, 2026-12-18.)
+		local yours = not (TK.keepers[p] ~= nil and alive(TK.keepers[p])) and (dist(px, py, mx, my) <= TAKE_YOU_M or (TK.mine[p] ~= nil and polls - TK.mine[p] <= 12))
+		if yours then
+			TK.seen[p] = polls
+			TK.claimed[p] = true
+		end
+		local _, armed = call("WEAPON::IS_PED_ARMED", "h,i32->b", p, GUN)
+		local gun = armed == true
+		local state: string? = nil
+		if cuffed[p] then
+			state = "cuffed"
+		elseif tt ~= nil and tt.down_at == nil and polls - tt.hot > THREAT_CALM then
+			state = "calm" -- stopped fighting a moment ago: held at gunpoint
+		elseif tt ~= nil and tt.down_at == nil then
+			state = if tt.gun then "armed_threat" else "fighting"
+		elseif p == subject and how == "fight" then
+			state = if gun then "armed_threat" else "fighting"
+		elseif runners[p] ~= nil or (p == subject and how == "flee") or (b ~= nil and b.surrendered == nil and math.sqrt(vx * vx + vy * vy) > RUN_V) then
+			state = "fleeing"
+		elseif (down[p] ~= nil and down[p].cuff) or (tt ~= nil and tt.down_at ~= nil) then
+			state = "grounded"
+		elseif b ~= nil and b.surrendered ~= nil then
+			state = "surrendered"
+		elseif gun and (b ~= nil or p == subject) then
+			state = "armed"
+		elseif p == subject and how == "stop" then
+			state = "stopped"
+		end
+		if state == nil then
+			return nil
+		end
+		if state == "grounded" or state == "surrendered" then
+			-- Officers' own catch (tackled, tased): theirs to cuff at once; else they wait a
+			-- moment for you (officer_brain HANDS_OFF_S).
+			local caught = TK.keepers[p] ~= nil and down[p] ~= nil
+			TK.since[p] = TK.since[p] or (if caught then polls - 2 * TK.brain.HANDS_OFF_S else polls)
+		else
+			TK.since[p] = nil
+		end
+		local since = math.max(TK.since[p] or polls, TK.seen[p] or -1000)
+		-- Might they have a weapon: one in hand, Dispatch said so, a threat with a gun, or
+		-- someone you put on the ground that nobody has frisked.
+		local may = gun or (b ~= nil and b.armed) or (tt ~= nil and tt.gun == true) or (state == "grounded" and b == nil)
+		if TK.frisked[p] and not gun then
+			may = false
+		end
+		return { id = p, x = px, y = py, vx = vx, vy = vy, state = state, may_be_armed = may, yours = yours, free_s = (polls - since) / 2,
+			claimed = TK.claimed[p] == true, handed = TK.handed[p] == true }
+	end
+
+	-- Once a poll: the scene as the officers' brain sees it, and its plan (TK.plan). Off on a
+	-- traffic stop, a chase, its stop, a high-risk stop and a raid (their own code).
+	function TK.brain_poll(me: string)
+		if TK.bp_at == polls then
+			return
+		end
+		TK.bp_at = polls
+		table.clear(TK.plan)
+		table.clear(TK.waiting)
+		TK.on = Settings.backup_brain ~= false and not pursuit and TK.stop_scene == nil and not high_risk and #raid_targets == 0 and stop_driver == nil
+		local mx, my = position(me)
+		if not TK.on or mx == nil or my == nil then
+			TK.on = false
+			return
+		end
+		-- Someone put down who's up and off (no officer stands over them now): chased again.
+		for p, dn in down do
+			if dn.cuff and not dn.shot and TK.spots[p] ~= nil then
+				local px, py = position(p)
+				local moved = TK.gone_off(p, px, py)
+				if moved ~= nil then
+					TK.up_again(p, moved)
+				end
+			end
+		end
+		local set: { [string]: boolean } = {}
+		for p in TK.book do
+			set[p] = true
+		end
+		if subject ~= nil then
+			set[subject] = true
+		end
+		for _, p in threat.list do
+			set[p] = true
+		end
+		for p in runners do
+			set[p] = true
+		end
+		for p, dn in down do
+			if dn.cuff and not dn.shot then
+				set[p] = true
+			end
+		end
+		table.clear(TK.armed_guess)
+		local sus: { any } = {}
+		for p in set do
+			local sp = TK.brain_suspect(p, mx, my)
+			if sp ~= nil then
+				table.insert(sus, sp)
+				TK.armed_guess[p] = sp.may_be_armed
+			end
+		end
+		local offs: { any } = {}
+		for _, u in active do
+			if u.kind == "backup" and u.phase == "there" and u.data.prisoner == nil and not u.data.at_runner and type(u.data.tasks) == "table" then
+				local lead = leads(u)
+				for i, o in u.crew do
+					if alive(o) then
+						local _, riding = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", o, false, true, false)
+						local ox, oy = position(o)
+						if riding ~= true and ox ~= nil and oy ~= nil then
+							local busy_on: string? = nil
+							for _, td in takedowns do
+								if td.o == o then
+									busy_on = td.p
+								end
+							end
+							local t = u.data.tasks[i] or {}
+							table.insert(offs, { id = o, x = ox, y = oy, gun = units.has_gun(u, i), lead = lead, first = i == 1,
+								busy = busy_on ~= nil, busy_on = busy_on, job = t.bjob, target = t.btarget, tactical = u.data.tactical == true })
+						end
+					end
+				end
+			end
+		end
+		if #offs == 0 then
+			return
+		end
+		local victim: any = nil
+		local v = TK.victim
+		if v ~= nil and valid(v.p) and alive(v.p) then
+			local vx, vy = position(v.p)
+			if vx ~= nil and vy ~= nil then
+				victim = { id = v.p, x = vx, y = vy, checked = v.checked }
+			end
+		end
+		local plan = TK.brain.plan({ now = polls / 2, you = { x = mx, y = my, gun = false }, suspects = sus, officers = offs, victim = victim })
+		for k, j in plan do
+			TK.plan[k] = j
+		end
+		-- Those covered for you, waiting to be handed over; a tip the first time.
+		for _, sp in sus do
+			if (sp.state == "grounded" or sp.state == "surrendered") and (sp.yours or sp.claimed) and not sp.handed then
+				local covered = false
+				for _, j in plan do
+					covered = covered or (j.job == "cover" and j.target == sp.id)
+				end
+				if covered then
+					table.insert(TK.waiting, sp.id)
+					if not TK.tipped[sp.id] then
+						TK.tipped[sp.id] = true
+						line("Units are covering them. Hand them over: {tap D-pad down|" .. RADIO_KEY .. ", then Units: take over}.")
+						log("hand-over: units covering someone of yours; waiting for your word")
+					end
+				end
+			end
+		end
+	end
+
+	-- You hand over the people the units are covering for you: they cuff and take them.
+	function TK.hand_over(by: string): boolean
+		if #TK.waiting == 0 then
+			return false
+		end
+		for _, p in TK.waiting do
+			TK.handed[p] = true
+		end
+		log(string.format("hand-over: %d person(s) handed to the units (%s)", #TK.waiting, by))
+		local name = nil
+		for _, u in active do
+			if u.kind == "backup" and u.phase == "there" then
+				name = u.name
+				break
+			end
+		end
+		line(if name ~= nil then name .. ": we've got them." else "Units: we've got them.")
+		table.clear(TK.waiting)
+		return true
+	end
+
+	-- One officer's brain job as officer_tasks' job, target, stop distance and spot.
+	function TK.brain_job(u: Units.Unit, i: number, o: string, t: any, bj: any, me: string, lead: boolean, you_armed: boolean): (string?, string, number, number?, number?)
+		if t.bjob ~= bj.job or t.btarget ~= bj.target then
+			t.bjob, t.btarget = bj.job, bj.target
+			if bj.job ~= "busy" then
+				log(string.format("brain: %s officer %d -> %s (%s)", u.name, i, bj.job, bj.why))
+			end
+		end
+		local job, who = bj.job, bj.target or me
+		if job == "busy" or not valid(who) then
+			return nil, me, 0
+		elseif job == "with_you" then
+			return if you_armed and units.has_gun(u, i) then "ready" else "with_you", me, if lead then 2.5 + i else 6.0
+		elseif job == "by_car" then
+			return "by_car", u.car :: string, 3.5
+		elseif job == "hold" then
+			return "hold_at", who, 1.0, bj.x, bj.y
+		elseif job == "cut_off" then
+			local ox, oy = position(o)
+			local px, py = position(who)
+			if ox ~= nil and oy ~= nil and px ~= nil and py ~= nil and dist(ox, oy, px, py) <= 8 then
+				return "chase", who, 2.5 -- headed them off: on them now
+			end
+			return "cut_off", who, 1.5, bj.x, bj.y
+		elseif job == "cover" then
+			if (TK.armed_guess[who] or u.data.tactical) and units.has_gun(u, i) then
+				return "aim", who, 5.0 + i
+			end
+			return "cover", who, 3.5
+		elseif job == "cover_cuff" then
+			return "aim", who, 4.0
+		elseif job == "guard" then
+			return "guard", who, 2.0
+		elseif job == "victim" then
+			return "victim", who, 2.5
+		end
+		if job == "engage" and threat.by[who] == nil then
+			return "fight", who, 2.5 + i -- (a fight you're dealing with, not yet on the threat list)
+		end
+		return job, who, 2.5 + i -- engage, chase, cuff
+	end
+
+	-- A takedown (takedown_poll's walk-up and cuffs) for the officer the brain sent to cuff.
+	function TK.td_begin(u: Units.Unit, i: number, p: string)
+		local o = u.crew[i]
+		table.insert(takedowns, { p = p, u = u, i = i, o = o, step = "go", polls = 0, cuff = true, shot = false, take = false,
+			woman = WOMEN[string.upper(u.crew_models[i])], kneel = false })
+		put_away(o)
+		call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", o, p, -1, 0.8, 1.0)
+		log(string.format("takedown %s officer %d: going to cuff them (the brain's pick)", u.name, i))
+	end
+
+	-- The brain's cuffing officer: to them; from 8 m on the ground (the game's surrender,
+	-- this officer as the threat, as after a tackle); then the takedown's cuffs.
+	function TK.cuff_go(u: Units.Unit, i: number, o: string, t: any, who: string, d: number, changed: boolean, woman: boolean?)
+		if changed or u.polls - (t.at or 0) >= 6 then
+			if changed then
+				put_away(o)
+				speak(o, "guard", true, woman)
+				line(u.name .. " is moving in to cuff them.")
+				t.down_at = nil
+			end
+			call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", o, who, -1, 1.0, if d > 8 then 2.0 else 1.0)
+			t.at = u.polls
+		end
+		if down[who] == nil and d <= 8 then
+			call("TASK::CLEAR_PED_TASKS", "h,b->", who, false)
+			call("TASK::_TASK_INTIMIDATED_2", "h,h,i32,b,b,b,b,b->b", who, o, 5, false, false, false, false, false)
+			down[who] = { at = polls, shot = false, cuff = true }
+			local gx, gy = position(who)
+			if gx ~= nil and gy ~= nil then
+				TK.spots[who] = { x = gx, y = gy } -- (up and off from here: chased)
+			end
+			vise.events.emit("police.officer_order", { person = to_hex(who), by = to_hex(o), ground = true })
+			speak(o, "aim", true, woman)
+			line(u.name .. ": on the ground, hands behind your back!")
+			log(string.format("brain: %s officer %d: ordered them to the ground (%.0f m)", u.name, i, d))
+			t.down_at = polls
+		elseif down[who] ~= nil and (t.down_at == nil or polls - t.down_at >= 3) and d <= 6 then
+			TK.td_begin(u, i, who)
+		end
+	end
+
+	-- The brain's officer checking on the call's victim: there 3 s, then said (hurt: first aid).
+	function TK.victim_go(u: Units.Unit, o: string, t: any, who: string, d: number, changed: boolean, _woman: boolean?)
+		if changed then
+			put_away(o)
+			call("TASK::TASK_GO_TO_ENTITY", "h,h,i32,f32,f32->", o, who, -1, 2.0, if d > 10 then 2.0 else 1.0)
+			line(u.name .. " is checking on the victim.")
+			t.vnear = 0
+		end
+		local v = TK.victim
+		if v == nil or v.p ~= who or v.checked or d > 4 then
+			return
+		end
+		t.vnear = (t.vnear or 0) + 1
+		if t.vnear >= 6 then
+			v.checked = true
+			local hurt = health_share(who) < HURT_HEALTH
+			if hurt then
+				down[who] = { at = polls - TAKE_SHOT_POLLS, shot = true, cuff = false } -- (first aid: td_start)
+			end
+			line(u.name .. (if hurt then ": the victim's hurt. First aid." else ": the victim's shaken but OK."))
+			log(string.format("brain: %s checked on the victim (health %d%%)", u.name, math.floor(health_share(who) * 100)))
+		end
+	end
+
+	-- A call suspect still loose (keeps the units on scene).
+	function TK.loose(): boolean
+		for p in TK.book do
+			if valid(p) and alive(p) and not cuffed[p] and not taken[p] then
+				return true
 			end
 		end
 		return false
@@ -3491,6 +4201,9 @@ function Backup.new(ctx: Ctx)
 			else
 				d.at_runner = nil
 				on_scene(u, u.name .. " is on scene.")
+				if d.kind ~= nil and d.kind.key == "supervisor" then
+					TK.sup_says(u, me)
+				end
 			end
 			speak(u.crew[2] or u.crew[1], "here", true, WOMEN[string.upper(u.crew_models[2] or u.crew_models[1])])
 		end
@@ -3566,7 +4279,7 @@ function Backup.new(ctx: Ctx)
 				return
 			end
 		end
-		if raid_id == nil and #threat.list == 0 and (subject == nil or not alive(subject)) and not TK.td_unit_busy(u) then
+		if raid_id == nil and #threat.list == 0 and (subject == nil or not alive(subject)) and not TK.td_unit_busy(u) and not TK.loose() then
 			local quiet = (quiet_polls[u.name] or 0) + 1
 			quiet_polls[u.name] = quiet
 			if quiet >= SCENE_OVER_POLLS then
@@ -3577,6 +4290,12 @@ function Backup.new(ctx: Ctx)
 			end
 		else
 			quiet_polls[u.name] = 0
+		end
+		local bt = TK.timer_ms()
+		TK.brain_poll(me)
+		local bt2 = TK.timer_ms()
+		if bt ~= nil and bt2 ~= nil then
+			TK.brain_ms += bt2 - bt
 		end
 		officer_tasks(u, me, leads(u))
 	end
@@ -3793,7 +4512,25 @@ function Backup.new(ctx: Ctx)
 			if patient ~= me then
 				TK.steady(patient)
 			end
+			-- The nearest medic kneels by them while the crew works (the first-aid clip, as an
+			-- officer's): live 2026-12-16 the medics stood round you with their arms folded.
+			if d.medic == nil then
+				local px, py = position(patient)
+				local best_d = MEDIC_REACH_M + 1
+				for i, m in u.crew do
+					local x, y = position(m)
+					if alive(m) and x ~= nil and y ~= nil and px ~= nil and py ~= nil and dist(x, y, px, py) < best_d then
+						best_d, d.medic = dist(x, y, px, py), { o = m, p = patient, u = u, i = i, kneel = false }
+					end
+				end
+			end
+			if d.medic ~= nil and d.polls < CARE_POLLS then
+				TK.kneel(d.medic)
+			end
 			if d.polls >= CARE_POLLS then
+				if d.medic ~= nil and d.medic.kneel and valid(d.medic.o) then
+					TK.aid_clips.stop(d.medic.o, TK.aid_dict, TK.aid_clip)
+				end
 				local ok_dead, dead = call("ENTITY::IS_ENTITY_DEAD", "h->b", patient)
 				if ok_dead and dead == true then
 					pronounced[to_hex(patient)] = true
@@ -3936,6 +4673,9 @@ function Backup.new(ctx: Ctx)
 		if k ~= nil then
 			table.remove(takedowns, k)
 		end
+		if why == "first aid over" and td.p == ctx.player_ped() then
+			officer_down_aided = true -- officer down (down.luau): you get up patched
+		end
 		if td.kneel and valid(td.o) then
 			TK.aid_clips.stop(td.o, TK.aid_dict, TK.aid_clip)
 		end
@@ -4056,12 +4796,18 @@ function Backup.new(ctx: Ctx)
 			if px == nil or py == nil then
 				continue
 			end
-			if not dn.shot and mx ~= nil and my ~= nil and dist(mx, my, px, py) <= TAKE_YOU_M then
+			-- An officer's own catch (tackled, tased) is theirs to cuff even with you beside them
+			-- (2026-12-18, user: units "never cuffed the suspect when he ran and stopped").
+			local theirs = TK.keepers[p] ~= nil and alive(TK.keepers[p])
+			if not dn.shot and not theirs and mx ~= nil and my ~= nil and dist(mx, my, px, py) <= TAKE_YOU_M then
 				dn.at = polls -- you're with them (not someone hurt: an officer comes at once)
 				continue
 			end
 			if polls - dn.at < (if dn.shot then TAKE_SHOT_POLLS else TAKE_POLLS) then
 				continue
+			end
+			if TK.on and dn.cuff and not dn.shot and not dn.take then
+				continue -- (the officers' brain sends someone to cuff them: TK.cuff_go)
 			end
 			-- The nearest free officer on foot.
 			local best_u: Units.Unit?, best_i, best_d = nil, 0, TAKE_OFFICER_M
@@ -4440,11 +5186,11 @@ function Backup.new(ctx: Ctx)
 					if not td.shot then
 						TK.td_end(td, "you cuffed them")
 					end
-				elseif (td.cuff or td.take) and mx ~= nil and my ~= nil and px ~= nil and py ~= nil and dist(mx, my, px, py) <= TAKE_YOU_M then
-					if down[p] ~= nil then
-						down[p].at = polls
-					end
-					TK.td_end(td, "you're dealing with them", true)
+				-- (Not once you've handed them over: seen live 2026-12-17, the officer walked up,
+				-- stopped because you stood by, was told to cuff again, 25 times over.)
+				-- (An officer who decided to cuff someone does it, wherever you are (user 2026-12-17:
+				-- "if an officer makes the decision to cuff he should do it regardless"); you
+				-- cuffing them first ends it above.)
 				elseif d <= (if td.cuff then TAKE_REACH_M else AID_REACH_M) then
 					if td.take and not td.cuff then
 						td.step, td.polls = "hand", 0
@@ -4493,7 +5239,7 @@ function Backup.new(ctx: Ctx)
 					else
 						TK.td_end(td, "the medics have them")
 					end
-				elseif (ems == nil and td.polls >= AID_POLLS) or td.polls >= AID_MAX_POLLS then
+				elseif ((ems == nil or p == me) and td.polls >= AID_POLLS) or td.polls >= AID_MAX_POLLS then
 					if td.kneel then
 						TK.aid_clips.stop(o, TK.aid_dict, TK.aid_clip)
 						td.kneel = false
@@ -4550,7 +5296,7 @@ function Backup.new(ctx: Ctx)
 		local best: Units.Unit? = nil
 		local n = 0
 		for _, u in active do
-			if going(u) and u.phase ~= "there" then
+			if going(u) and u.phase ~= "there" and units.status(u) ~= "overhead" then
 				n += 1
 				if best == nil or units.eta(u) < units.eta(best) then
 					best = u
@@ -4648,6 +5394,8 @@ function Backup.new(ctx: Ctx)
 			TK.tscene = nil
 			TK.traffic.clear("off duty")
 			k9.clear("off duty")
+			if officer_down ~= nil then officer_down.reset(ctx.player_ped()) end
+			officer_down_ms = nil
 			for _, unit in active do
 				if unit.kind == "recovery" then recovery.cancel(unit) end
 			end
@@ -4688,6 +5436,44 @@ function Backup.new(ctx: Ctx)
 		if me == nil then
 			return
 		end
+		if Settings.officer_down ~= false then
+			if officer_down == nil then
+				officer_down = Down.new({ call = call, log = log, vise = vise,
+					line = function(text: string) line(text) end,
+					notify = function(title: string, body: string, short: string?)
+						vise.events.emit("police.notify", { title = title, body = body, kind = "call", short = short })
+					end,
+					radio = function(say: string) radio(nil, say) end,
+					request = function(who: string, kind: string, code3: boolean, person: string?): boolean
+						return request(who, kind, code3, person)
+					end,
+					-- You down and hurt: the nearest officer on scene comes for first aid (TK.td_start).
+					first_aid = function(who: string)
+						TK.tended[who] = nil -- the last time you were down doesn't count
+						if down[who] == nil then
+							down[who] = { at = polls - TAKE_SHOT_POLLS, shot = true, cuff = false }
+						end
+					end,
+					-- You're up again: nobody comes for first aid any more.
+					clear_aid = function(who: string)
+						down[who] = nil
+						for _, td in table.clone(takedowns) do
+							if td.p == who then
+								TK.td_end(td, "you're back on your feet")
+							end
+						end
+					end,
+					aided = function(): boolean
+						local was = officer_down_aided
+						officer_down_aided = false
+						return was
+					end,
+				})
+			end
+			local t = now or ticks * 33
+			officer_down.tick(me, t, if officer_down_ms ~= nil then math.clamp(t - officer_down_ms, 0, 500) else 0)
+			officer_down_ms = t
+		end
 		local ask = asked
 		if ask ~= nil then
 			asked = nil
@@ -4700,7 +5486,7 @@ function Backup.new(ctx: Ctx)
 				radar_request_target = nil
 			elseif ask.kind == "raid_response" then
 				request_raid_response(me)
-			elseif ask.kind == "k9_sniff" or ask.kind == "k9_send" then
+			elseif ask.kind == "k9_sniff" or ask.kind == "k9_send" or ask.kind == "k9_search" then
 				k9_do(ask.kind)
 			elseif ask.kind == "checkpoint" then
 				vise.events.emit("police.checkpoint", { on = ask.on ~= false })
@@ -4724,15 +5510,33 @@ function Backup.new(ctx: Ctx)
 		menu_tick(me)
 		spikes.tick()
 		units.boost_tick()
+		TK.lap("partner, officer down, buttons, menu")
 		if ticks % POLL_TICKS ~= POLL_OFFSET then
 			return
 		end
 		polls += 1
+		-- The air unit's target: the chase car, someone running from a stop, else a threat.
+		if polls % 4 == 0 then
+			local at: string? = units.chase_car()
+			if at == nil then
+				for r in runners do
+					if alive(r) then at = r break end
+				end
+			end
+			if at == nil then
+				for _, p in threat.list do
+					if alive(p) then at = p break end
+				end
+			end
+			units.set_air_target(at)
+		end
 		units.poll(me)
+		TK.lap("units (driving, arriving)")
 		spikes.poll()
 		roadblock.poll()
 		k9.poll(me)
 		custody_poll(me)
+		TK.lap("spikes, roadblock, K9, custody")
 		-- Tips, once per load each.
 		if subject ~= nil then
 			if how == "cuffed" then
@@ -4750,6 +5554,29 @@ function Backup.new(ctx: Ctx)
 		for _, u in active do
 			backed = backed or (u.kind == "backup" and going(u))
 		end
+		if not backed and on_duty and Settings.backup_auto_shots ~= false and polls % 4 == 0
+			and polls - (TK.auto_shots_at or -AUTO_SHOTS_GAP) >= AUTO_SHOTS_GAP then
+			-- Shots near you and nobody coming: a patrol unit Code 3 on its own.
+			for _, p in people_near(me, AUTO_SHOTS_M) do
+				local _, shooting = call("PED::IS_PED_SHOOTING", "h->b", p)
+				if shooting ~= true then
+					-- (live 2026-12-16 an armed attacker set on you never fired for a minute)
+					local _, on_you = call("PED::IS_PED_IN_COMBAT", "h,h->b", p, me)
+					if on_you == true then
+						local _, armed = call("WEAPON::IS_PED_ARMED", "h,i32->b", p, GUN)
+						shooting = armed == true
+					end
+				end
+				if shooting == true and threat_ok(p) then
+					TK.auto_shots_at = polls
+					local where = from_you(me, p)
+					line("Dispatch: Armed suspect on you" .. (if where ~= nil then " (" .. where .. ")" else "") .. ". A unit is coming Code 3.")
+					log("backup: an armed attacker near you and no backup: a patrol unit Code 3 on its own")
+					request(me, "patrol", true, nil, nil, true)
+					break
+				end
+			end
+		end
 		if backed then
 			threat_look(me)
 		elseif #threat.list > 0 then
@@ -4758,10 +5585,14 @@ function Backup.new(ctx: Ctx)
 			end
 			threat.engaged = false
 		end
+		TK.lap("threat look")
 		after_chase_poll()
 		TK.stop_poll(me)
 		TK.traffic_poll(me)
+		TK.lap("chase stop, scene traffic")
 		TK.takedown_poll(me)
+		TK.lap("takedowns, first aid")
+		TK.brain_ms = 0
 		for i = #active, 1, -1 do
 			local u = active[i]
 			local radar_driver = u.data.radar_driver
@@ -4834,8 +5665,22 @@ function Backup.new(ctx: Ctx)
 					line(u.name .. " " .. report)
 					units.dismiss(u, "fire assessment complete")
 				end
-			elseif u.kind == "air" and raid_id == nil then
-				units.dismiss(u, "the incident ended")
+			elseif u.kind == "air" and raid_id == nil and not pursuit and call_on == nil and next(runners) == nil
+				and #threat.list == 0 then
+				u.data.idle = (u.data.idle or 0) + 1
+				if u.data.idle == 20 then -- 10 s with nothing to watch
+					u.data.arrived = true -- (not "couldn't get to you": live 2026-12-16)
+					line(u.name .. ": Nothing for us to watch. Returning to base.")
+					units.dismiss(u, "the incident ended")
+				end
+			elseif u.kind == "air" then
+				u.data.idle = 0
+			elseif u.data.kind ~= nil and u.data.kind.key == "supervisor" and u.data.arrived and #threat.list == 0 then
+				u.data.sup_polls = (u.data.sup_polls or 0) + 1
+				if u.data.sup_polls == 60 then -- 30 s on scene with no threat
+					line(u.name .. (if u.data.sup_threat then ": Good work. Scene's safe. I'm clearing." else ": Looks good. I'm clearing. Carry on."))
+					units.dismiss(u, "the supervisor is done")
+				end
 			end
 			announce(u, u.phase == "gone")
 			if u.phase == "gone" then
@@ -4845,6 +5690,11 @@ function Backup.new(ctx: Ctx)
 				end
 			end
 		end
+		TK.lap("units on scene")
+		if TK.brain_ms >= 0.5 then
+			table.insert(TK.laps, { "(of which the brain)", TK.brain_ms })
+		end
+		Prof.piece("backup officers' brain", TK.brain_ms)
 		local sc = scene
 		if sc ~= nil then
 			scene_poll(sc, me)
@@ -4867,10 +5717,27 @@ function Backup.new(ctx: Ctx)
 	end
 	function b.tick()
 		local t0 = if on_duty then clock() else nil
+		table.clear(TK.laps)
+		table.clear(units.slow_steps) -- (only this tick's)
+		TK.lap_t = if t0 ~= nil then TK.timer_ms() else nil
+		Prof.state.units = #active -- (viduty.luau's cost lines)
 		tick_body(t0)
+		TK.lap("the rest")
+		TK.lap_t = nil
 		local t1 = if t0 ~= nil then clock() else nil
 		if t0 ~= nil and t1 ~= nil then
 			local spent = t1 - t0
+			if spent >= SLOW_TICK_MS and t1 - TK.slow_said >= 1000 then
+				-- What took the time (lag hunt): the slowest parts first, then the units' steps.
+				TK.slow_said = t1
+				table.sort(TK.laps, function(a, b2) return a[2] > b2[2] end)
+				local parts: { string } = {}
+				for _, l in TK.laps do
+					table.insert(parts, string.format("%s %.0f ms", l[1], l[2]))
+				end
+				local steps = if #units.slow_steps > 0 then "; unit steps: " .. table.concat(units.slow_steps, ", ") else ""
+				log(string.format("slow tick: %d ms (%d unit(s)): %s%s", spent, #active, table.concat(parts, ", "), steps))
+			end
 			cost_ms += spent
 			cost_ticks += 1
 			cost_max = math.max(cost_max, spent)

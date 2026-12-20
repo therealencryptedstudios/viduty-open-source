@@ -735,6 +735,48 @@ Calls.KINDS = {
 		weight = 2,
 		fines = { { "Disorderly conduct", 150 }, { "Disturbing the peace", 200 } },
 		variants = {
+			-- A neighbour called; the victim says it's fine but the bruise says otherwise (2026-12-16).
+			covered_up = {
+				weight = 2,
+				anchor = "witness",
+				opposite = true,
+				say = "A neighbour heard a fight next door and now it's gone quiet. The neighbour: {anchor}.",
+				cast = { "witness", "victim", "suspect" },
+				labels = { witness = "Neighbour" },
+				place = { victim = { 6.0, 30 }, suspect = { 7.5, 40 } },
+				acts = { witness = "stand", victim = "stand", suspect = "watch victim" },
+				arrive = { witness = "come" },
+				hint = "The victim may not tell you the truth with their partner listening. Hear the neighbour, then look closer.",
+				guilty = true,
+				lies = true,
+				proof = { "witness_what", "victim_hurt" },
+				right = SERIOUS,
+				back = 0.4,
+				odds = { confess = 0.3, confront_run = 0.25 },
+				lines = {
+					witness = {
+						what = { "Shouting, then a thud against the wall, then nothing. I've heard it before. I didn't want to call, but...",
+							"I heard {suspect} screaming and something smash. Then it went quiet. That scared me more." },
+						who = "{Suspect}. The one watching us now.",
+					},
+					victim = {
+						what = { "Nothing happened. We had words, that's all. Really.", "It's fine. The neighbours are nosy." },
+						who = "Nobody did anything.",
+						hurt = "It's... I walked into a door. Fine. {Suspect_he} grabbed my arm. Please don't tell {suspect_him} I said.",
+					},
+					suspect = {
+						story = { "We were watching TV. Somebody's wasting your time.", "We had a disagreement. It's over. You can go." },
+						confess = "I grabbed {victim_him}. I lost it. I didn't mean to hurt {victim_him}.",
+						deny = "You've got nothing. {Victim_he} told you it was fine.",
+						warned = "Fine. I'll go for a walk.",
+					},
+				},
+				clues = {
+					witness_what = "The neighbour heard a thud and then silence",
+					victim_hurt = "Fresh bruises on the victim's arm",
+					confessed = "{Suspect_he} admitted grabbing {victim_him}",
+				},
+			},
 			-- Someone got hurt; two stories that don't match.
 			pushed = {
 				weight = 2,
@@ -819,6 +861,52 @@ Calls.KINDS = {
 		weight = 2,
 		fines = { { "Disorderly conduct", 150 }, { "Affray", 300 } },
 		variants = {
+			-- Thrown out of a bar and still swinging; the bouncer saw it all (2026-12-16).
+			bar = {
+				weight = 2,
+				anchor = "suspect",
+				say = "A fight outside a bar. Staff threw two people out and they're still at it.",
+				cast = { "suspect", "victim", "witness?", "bystander?" },
+				labels = { victim = "Other fighter", witness = "Bouncer", bystander = "Drinker" },
+				place = { victim = { 1.6, 0 } },
+				acts = { suspect = "fight victim", victim = "fight suspect", witness = "watch suspect", bystander = "watch victim" },
+				arrive = { witness = "come" },
+				after_fight = "face",
+				hint = "A bar fight. Stop it, hear the bouncer, then find out who started it.",
+				guilty = true,
+				lies = true,
+				proof = { "witness_what", "bystander_what" },
+				right = { arrested = "good", cited = "good", warned = "fair", let_go = "poor", escaped = "poor", dead = "poor", cleared = "poor" },
+				odds = { arrive_fight = 0.1, confess = 0.35, confront_run = 0.3 },
+				lines = {
+					victim = {
+						what = { "{Suspect_he} threw a bottle at me over the pool table! I just shoved {suspect_him} off.",
+							"I was sitting at the bar minding my own business and {suspect_he} came at me." },
+						who = "{Suspect}. Drunk as anything.",
+						hurt = "Cut my hand on the glass. I'll live.",
+					},
+					witness = {
+						what = { "{Suspect} started it inside. Swung at the other one, so we threw them both out. Then {suspect_he} went again.",
+							"I've had {suspect_him} on the door before. {Suspect_he} threw the first punch, I saw it." },
+						who = "{Suspect}. I'll be barring {suspect_him}.",
+					},
+					bystander = {
+						what = "Something about a spilled drink. {Suspect} swung first, then it all went off.",
+					},
+					suspect = {
+						story = { "The bouncer's got it in for me. Ask anyone in there!", "{Victim_he} took my seat. Then {victim_he} pushed me." },
+						confess = "Alright, I swung first. I'd had a few. I'm sorry.",
+						deny = "I want a lawyer.",
+						warned = "Fine. I'm going home.",
+					},
+				},
+				clues = {
+					victim_what = "The other fighter says {suspect} started it",
+					witness_what = "The bouncer saw {suspect} throw the first punch",
+					bystander_what = "A drinker saw {suspect} swing first",
+					confessed = "{Suspect_he} admitted swinging first",
+				},
+			},
 			-- Two people fighting when you get there.
 			brawl = {
 				weight = 3,
@@ -1141,6 +1229,8 @@ Calls.KINDS = {
 						what = { "{Suspect_he} was all over the road, then straight into the kerb. Got out and nearly fell over.",
 							"I was behind {suspect_him} at the lights. Weaving the whole way, then bang, into the kerb." },
 						who = "{Suspect}, the driver. Still by the car.",
+						extra = { { key = "s_tow", row = "Call a tow for the wreck", title = "Tow",
+							text = "Thank you. That car isn't going anywhere on its own.", does = "tow" } },
 					},
 					suspect = {
 						story = { "A cat ran out! I swerved. Anyone would've.", "I've had one drink. One. The road's slippery." },
@@ -1189,6 +1279,8 @@ Calls.KINDS = {
 					caller = {
 						what = "{Suspect_he} drifted across the lane and hit the kerb. Now {suspect_he}'s slurring and shaking.",
 						who = "{Suspect}. Drunk, I reckon.",
+						extra = { { key = "s_tow", row = "Call a tow for the wreck", title = "Tow",
+							text = "Thank you. That car isn't going anywhere on its own.", does = "tow" } },
 					},
 					suspect = {
 						story = { "I... I don't feel right. Everything's... far away.", "Sorry. Sorry. I'm so... tired." },
@@ -1218,6 +1310,50 @@ Calls.KINDS = {
 		weight = 2,
 		fines = { { "Attempted vehicle theft", 400 }, { "Criminal damage", 250 } },
 		variants = {
+			-- Still in the car going through the glovebox: they run when they see you (2026-12-16).
+			in_progress = {
+				weight = 2,
+				anchor = "caller",
+				at_car = true,
+				door = 0,
+				say = "Someone is going through a parked car right now. The caller is watching from across the road: {anchor}.",
+				cast = { "caller", "suspect" },
+				labels = { caller = "Caller", suspect = "Suspect" },
+				by_car = { suspect = true },
+				acts = { caller = "watch suspect", suspect = "stand" },
+				arrive = { caller = "come" },
+				hint = "They're still at the car. Get to them before they see you.",
+				guilty = true,
+				lies = true,
+				proof = { "frisk", "car", "caller_what" },
+				find = "a car stereo and a phone charger that aren't theirs",
+				find_charge = "theft from a vehicle",
+				find_clue = "A car stereo and a phone charger on {suspect_him}",
+				required_clues = { "car" },
+				items = { { prompt = "Look: the car", title = "The car", at_car = true,
+					text = "The window's smashed and the dash has a hole where the stereo was.", clue = "car" } },
+				odds = { arrive_run = 0.55, confess = 0.4, confront_run = 0.45 },
+				right = { arrested = "good", cited = "fair", warned = "poor", let_go = "poor", escaped = "poor", dead = "poor", cleared = "poor" },
+				lines = {
+					caller = {
+						what = { "{Suspect_he} smashed the window of {car_a} and climbed half inside. Took something from the dash.",
+							"I watched {suspect_him} try three cars before {car_a}. That one was open." },
+						who = "{Suspect}. Right there.",
+					},
+					suspect = {
+						story = { "I'm waiting for my friend. This is their car.", "I found the window like this! I was going to call you." },
+						confess = "Okay! I took the stereo. I owe some people money.",
+						deny = { "Search me then. Oh wait.", "I'm not saying anything." },
+						warned = "Alright, alright. I'm going.",
+					},
+				},
+				clues = {
+					caller_what = "The caller saw {suspect_him} go into {car_a}",
+					car = "{Car_a}'s window smashed and the stereo gone",
+					frisk = "A car stereo on {suspect_him}",
+					confessed = "{Suspect_he} admitted taking the stereo",
+				},
+			},
 			-- Caught at it: the alarm going, the door forced.
 			caught = {
 				weight = 3,
@@ -1448,6 +1584,15 @@ for _, key in { "noise_complaint", "missing_pet", "street_race", "fugitive_searc
 	end
 end
 
+-- Leonida's own calls (weird_calls.luau): a gator where it shouldn't be, and more to come.
+local weird_calls = require("viduty/weird_calls")
+for _, key in { "gator", "wildlife" } do
+	if settings["call_" .. key] ~= false then
+		Calls.KINDS[key] = weird_calls[key]
+		table.insert(Calls.ORDER, key)
+	end
+end
+
 local raids = require("viduty/raids")
 for _, key in { "drug_raid", "firearms_raid", "contraband_raid", "bank_heist", "hostage_crisis", "armed_standoff" } do
 	if settings.police_scenarios ~= false and settings["call_" .. key] ~= false then
@@ -1455,6 +1600,27 @@ for _, key in { "drug_raid", "firearms_raid", "contraband_raid", "bank_heist", "
 		table.insert(Calls.ORDER, key)
 	end
 end
+
+-- The remade calls (callkit.luau; each one's own file is loaded when it starts). `kit` sends
+-- Dispatch to the call kit instead of the old engine; the variant is how it's listed, and a
+-- test can pass any other variant words through (call_robbery.luau reads them).
+Calls.KINDS.store_robbery = {
+	title = "Store robbery",
+	code = 3,
+	weight = 3,
+	emergency = true,
+	kit = true,
+	fines = { { "Armed robbery", 2500 } },
+	variants = {
+		in_progress = { weight = 1, name = "Robbery in progress" },
+	},
+}
+table.insert(Calls.ORDER, "store_robbery")
+
+-- The calls remake (user 2026-12-16: "the calls are SO shit", a full reset): every call is
+-- rebuilt one at a time. Dispatch sends, and the Dispatch panel lists, only the kinds in
+-- here; the old ones stay in the code as parts until a remake replaces them.
+Calls.ENABLED = { store_robbery = true } :: { [string]: boolean }
 
 -- What each variant is, in a few words: the Dispatch panel's scenario list (variant.name).
 local NAMES: { [string]: { [string]: string } } = {
@@ -1499,24 +1665,35 @@ Calls.KINDS.bank_bolo = {
 }
 
 -- A kind, then a variant, by weight. `only`: a kind key (AFK runs, tests).
-function Calls.pick(only: string?, emergency_share: number): (string, string)
+-- Nil when no kind is switched on (Calls.ENABLED). Emergency or not as emergency_share
+-- says, else the other sort when none of that sort is on.
+function Calls.pick(only: string?, emergency_share: number): (string?, string?)
 	local kind_key: string
 	if only ~= nil and Calls.KINDS[only] ~= nil then
 		kind_key = only
 	else
 		local want_emergency = math.random() < emergency_share
+		local function fits(k: any, key: string): boolean
+			return (k.emergency == true) == want_emergency and not k.manual and Calls.ENABLED[key] == true
+		end
 		local total = 0
 		for _, key in Calls.ORDER do
-			local k = Calls.KINDS[key]
-			if (k.emergency == true) == want_emergency and not k.manual then
-				total += k.weight or 1
+			if fits(Calls.KINDS[key], key) then total += Calls.KINDS[key].weight or 1 end
+		end
+		if total == 0 then
+			want_emergency = not want_emergency
+			for _, key in Calls.ORDER do
+				if fits(Calls.KINDS[key], key) then total += Calls.KINDS[key].weight or 1 end
 			end
+		end
+		if total == 0 then
+			return nil, nil
 		end
 		local roll = math.random() * total
 		kind_key = Calls.ORDER[1]
 		for _, key in Calls.ORDER do
 			local k = Calls.KINDS[key]
-			if (k.emergency == true) == want_emergency and not k.manual then
+			if fits(k, key) then
 				roll -= k.weight or 1
 				if roll <= 0 then
 					kind_key = key

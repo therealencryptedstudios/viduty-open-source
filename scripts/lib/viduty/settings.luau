@@ -21,6 +21,10 @@ local SETTINGS = {
 	-- Dispatch hurries you, then the victim is hurt or the suspect walks off, and the
 	-- call's rating drops a step.
 	call_clock = true,
+	-- @label Robberies at more stores
+	-- Store robbery calls at every store where the call has been tested in the
+	-- game (24/7s, gas stations, a liquor store). Off: only the 24/7 in Key Lento.
+	robbery_more_stores = true,
 
 	-- @section Backup and pursuit tactics
 	-- @label Traffic unit
@@ -318,10 +322,32 @@ local SETTINGS = {
 	-- when the game drops it), they follow the fleeing car as they follow yours.
 	backup_chase_task = true,
 
+	-- @label Pursuits: units think for themselves
+	-- In a car chase each backup unit takes its own job: one stays on the car,
+	-- one backs it up, others take parallel roads or cut it off ahead, and a
+	-- unit that's stuck backs out. Off: every unit follows the fleeing car.
+	pursuit_unit_brain = true,
+
+	-- @label Pursuits: units try a PIT
+	-- On a straight road at moderate speed, late in a chase, the unit right
+	-- behind the fleeing car tries to spin it out by tapping its rear corner.
+	pursuit_unit_pit = true,
+
+	-- @label Pursuits: units ask for spikes and a roadblock
+	-- In a long car chase the units ask for a spike strip (after 45 s), then a
+	-- roadblock (after 90 s), as if you had asked on the radio.
+	pursuit_unit_tools = true,
+
 	-- @label Backup: officers who fight well
 	-- Officers who join a fight get the game's best combat ability and a fair
 	-- aim; off, they fight as the game made them.
 	backup_combat_tune = true,
+
+	-- @label Backup: units come when you're shot at
+	-- Someone shooting near you while no backup is with you or on its way: a
+	-- patrol unit is sent Code 3 on its own (at most every 5 minutes); off, only
+	-- when you ask.
+	backup_auto_shots = true,
 
 	-- @label Backup: arm the officers
 	-- Officers are given the game's own police weapons (patrol: pistol; an SUV's
@@ -358,6 +384,26 @@ local SETTINGS = {
 	-- Anyone cuffed wears the game's handcuff model on their wrists (only the
 	-- look: the cuffing is the game's either way).
 	visible_cuffs = true,
+
+	-- @label Cuffing with the game's police arrest
+	-- Cuffing is the game's own police arrest, the one its cops use: the game lines
+	-- you both up and puts the cuffs on. Off (or if the game won't run it for you):
+	-- the short cuffing clip from before.
+	arrest_game_anims = true,
+
+	-- @label Escort holds them by the arm
+	-- Escort keeps them right at your left side, walking with their own cuffed walk at your
+	-- pace (run and sprint when you do). Off: they follow you on their own and can trail behind.
+	escort_hold = true,
+
+	-- @label Your hand on their arm while you escort
+	-- While you lead someone on foot, your upper body holds their arm with the game's own arrest
+	-- hold; your legs walk as ever. Never with a weapon in your hand or in a vehicle.
+	escort_grip = true,
+	-- Shot or beaten on duty you go down hurt instead of dying: a unit and an ambulance
+	-- come code three; hold Backspace or B to give up.
+	-- @label Officer down instead of dying on duty
+	officer_down = true,
 
 	-- @label Police Profile (how corrupt you are)
 	-- On duty the game's Criminal Profile shows your Police Profile: bribes, pocketed

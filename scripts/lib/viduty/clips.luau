@@ -15,8 +15,18 @@ local LOWER_OFF = 3 -- that many such ticks: you're held LOWER_HOLD under the li
 
 export type At = { x: number, y: number, z: number, deg: number }
 -- A pair of clips: theirs and yours, from one dict, and how much higher than
--- standing yours holds your feet (lift, metres).
-export type Pair = { dict: number, them: number, you: number, seconds: number, behind: number, lift: number }
+-- standing yours holds your feet (lift, metres). `origin`: both are given one
+-- start point with the anim flag TAF_EXTRACT_INITIAL_OFFSET, so the game puts
+-- each person where the clip starts them (else yours starts `behind` metres
+-- back by hand). `blend`: blend in, seconds (default BLEND_S). `name`: for the log.
+export type Pair = { dict: number, them: number, you: number, seconds: number, behind: number, lift: number,
+	origin: boolean?, blend: number?, name: string? }
+-- Anim flags (eAnimFlags, buffer 0x38), named from the game's own table (.rdata 0x06338460)
+-- by the hash database 2026-12-15: bit 0 TAF_LOOPING, bit 4 TAF_EXTRACT_INITIAL_OFFSET.
+-- (GTA V's 0x1000 is TAF_DISABLE_RELEASE_EVENTS here: why it "changed nothing" 2026-12-08.)
+Clips.TAF_LOOPING = 0x1
+Clips.TAF_EXTRACT_INITIAL_OFFSET = 0x10
+export type PlayOpts = { extract: boolean?, blend: number? }
 
 type Call = (name: string, sig: string, ...any) -> (boolean, any, any, any)
 
@@ -61,22 +71,25 @@ function Clips.new(call: Call, log: (string) -> (), anims: boolean)
 	end
 
 	-- PLAY_ENTITY_SCRIPTED_ANIM's params, as the RE (section 4.2) lays them out.
-	local function anim_params(dict: number, clip: number, flags: number, at: At?, no_leg_ik: boolean?): buffer
+	local function anim_params(dict: number, clip: number, flags: number, at: At?, no_leg_ik: boolean?, opts: PlayOpts?): buffer
 		local b = buffer.create(0x90) -- zero-filled; 0x00-0x07 is never read
 		buffer.writeu32(b, 0x08, dict)
 		buffer.writeu32(b, 0x0C, clip)
 		buffer.writef32(b, 0x14, 1.0)
 		buffer.writef32(b, 0x18, 1.0)
 		-- Blend in/out are seconds: with 8.0 any clip under 8 s starts blending out at once.
-		buffer.writef32(b, 0x20, BLEND_S)
+		buffer.writef32(b, 0x20, if opts ~= nil and opts.blend ~= nil then opts.blend else BLEND_S)
 		buffer.writef32(b, 0x24, BLEND_S)
 		buffer.writef32(b, 0x50, -1.0) -- the game's own default
 		buffer.writei32(b, 0x28, -1) -- play time: -1 = the whole clip (game default); 0 ends it at once
+		local anim_flags = 0
 		if bit32.band(flags, 0x20) ~= 0 then
-			buffer.writeu32(b, 0x38, 1) -- anim flag bit 0 is what loops the clip
+			anim_flags = Clips.TAF_LOOPING -- what loops the clip (live)
 		end
-		-- No anim flag 0x1000 (GTA V's AF_EXTRACT_INITIAL_OFFSET) on paired clips: it changed nothing
-		-- live; both people still start on the shared start point.
+		if opts ~= nil and opts.extract then
+			anim_flags = bit32.bor(anim_flags, Clips.TAF_EXTRACT_INITIAL_OFFSET)
+		end
+		buffer.writeu32(b, 0x38, anim_flags)
 		buffer.writeu32(b, 0x40, flags) -- player flags: 0x20 looped
 		if no_leg_ik then
 			buffer.writeu32(b, 0x48, 1) -- IK flags: bit 0 is AIK_DISABLE_LEG_IK in the game's own table
@@ -92,8 +105,26 @@ function Clips.new(call: Call, log: (string) -> (), anims: boolean)
 		return b
 	end
 
-	function kit.play(ped: string, dict: number, clip: number, flags: number, at: At?, no_leg_ik: boolean?): boolean
-		return (call("TASK::PLAY_ENTITY_SCRIPTED_ANIM", "h,buf->", ped, anim_params(dict, clip, flags, at, no_leg_ik)))
+	function kit.play(ped: string, dict: number, clip: number, flags: number, at: At?, no_leg_ik: boolean?, opts: PlayOpts?): boolean
+		return (call("TASK::PLAY_ENTITY_SCRIPTED_ANIM", "h,buf->", ped, anim_params(dict, clip, flags, at, no_leg_ik, opts)))
+	end
+
+	-- Where a clip given at `origin` put someone, in the origin's own frame
+	-- (x right, y forward, z up, deg turned): what TAF_EXTRACT_INITIAL_OFFSET added.
+	-- Forward for a heading h is (-sin h, cos h) (live).
+	function kit.offset_from(origin: At, now: At): At
+		local r = math.rad(origin.deg)
+		local c, s = math.cos(r), math.sin(r)
+		local dx, dy = now.x - origin.x, now.y - origin.y
+		return { x = dx * c + dy * s, y = -dx * s + dy * c, z = now.z - origin.z, deg = ((now.deg - origin.deg + 180) % 360) - 180 }
+	end
+
+	-- The start point that puts someone whose clip offset is `off` on `at` (their spot, facing at.deg).
+	function kit.origin_for(at: At, off: At): At
+		local deg = at.deg - off.deg
+		local r = math.rad(deg)
+		local c, s = math.cos(r), math.sin(r)
+		return { x = at.x - (off.x * c - off.y * s), y = at.y - (off.x * s + off.y * c), z = at.z - off.z, deg = deg % 360 }
 	end
 
 	function kit.playing(ped: string, dict: number, clip: number): boolean

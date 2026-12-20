@@ -41,13 +41,11 @@ return function(vise: any)
 local Book = require("viduty/recordbook")
 local Settings = require("viduty/settings")
 local Util = require("viduty/util")
-local DashDisplay = require("viduty/dash")
-local RadarConsole = require("viduty/radar_console")
+local Pace = require("viduty/pace")
 local Cars: { [string]: { string } } = require("viduty/radio_cars")
 
 local S: any = Settings
 local ON = S.reader_on ~= false
-local DASH = S.dash_units ~= false
 local RANGE_M = math.clamp(tonumber(S.reader_range_m) or 24, 10, 40)
 local HIT_ONE_IN = math.max(4, math.floor(tonumber(S.reader_hit_one_in) or 45))
 local QUIET_S = math.max(0, tonumber(S.reader_quiet_s) or 75) -- no new hit sooner than this after the last
@@ -71,7 +69,6 @@ local KINDS: { [string]: any } = {
 	expired = { weight = 25, red = false, short = "Registration expired", words = "Registration EXPIRED" },
 	uninsured = { weight = 20, red = false, short = "No insurance", words = "NO INSURANCE on file" },
 	bolo = { weight = 0, red = true, short = "BOLO match", words = "%s BOLO %d: %s" },
-	hotlist = { weight = 0, red = true, short = "Radar hotlist" },
 }
 local ROLLED = { "stolen", "wanted", "suspended", "expired", "uninsured" }
 local WARRANTS = { "failure to appear", "unpaid fines", "theft", "assault", "burglary" }
@@ -84,7 +81,7 @@ local function log(message: string)
 	vise.log("police_reader: " .. message)
 end
 
-if not ON and not DASH then
+if not ON then
 	log("the plate reader is off (settings.luau reader_on)")
 	return
 end
@@ -237,18 +234,6 @@ local claimed: { [string]: boolean } = {} -- cars another part marked wanted (po
 local sending = false -- our own police.suspect_car is going out
 local total, total_hits = 0, 0
 local was_reading = false
-local console: any
-local function read_time(): string
-	local ok_h, h = call("CLOCK::GET_CLOCK_HOURS", "->i32")
-	local ok_m, m = call("CLOCK::GET_CLOCK_MINUTES", "->i32")
-	return if ok_h and ok_m and type(h) == "number" and type(m) == "number"
-		then string.format("%02d:%02d", h, m) else "--:--"
-end
-
-local function emit_read(payload: any)
-	console.record(payload, read_time())
-	vise.events.emit("police.reader", payload)
-end
 local here_x, here_y, here_fx, here_fy = 0, 0, 0, 1 -- your car this scan: where, which way
 
 local function hit_count(): number
@@ -370,12 +355,10 @@ local function raise_hit(mine: string, car: string, driver: string, plate: strin
 	elseif kind == "uninsured" then
 		v.ins = "None on file"
 		detail = K.words
-	elseif kind == "hotlist" then
-		detail = bolo.reason
 	else
 		detail = string.format(K.words, if part then "MAY MATCH" else "MATCHES", bolo.id, tostring(bolo.x))
 	end
-	if kind ~= "stolen" and kind ~= "bolo" and kind ~= "hotlist" then
+	if kind ~= "stolen" and kind ~= "bolo" then
 		v.st = false -- the reader checked: not reported stolen
 	end
 	v.n += 1
@@ -386,7 +369,7 @@ local function raise_hit(mine: string, car: string, driver: string, plate: strin
 
 	-- (a BOLO's car is its own part's: found, not taken over)
 	local h: Hit = { car = car, driver = driver, plate = plate, kind = kind, model = model, at = clock(), stopped = false,
-		hooked = kind ~= "bolo" and kind ~= "hotlist" }
+		hooked = kind ~= "bolo" }
 	hits[car] = h
 	last_hit_at = h.at
 	total_hits += 1
@@ -405,18 +388,16 @@ local function raise_hit(mine: string, car: string, driver: string, plate: strin
 		vise.events.emit("police.map.set", { id = h.map_id, kind = "point", entity = hx, name = "Plate reader hit", owner = "reader", seconds = HIT_S })
 	end
 	local where, dist = whereabouts(mine, car)
-	if console.audio then
-		vise.events.emit("police.radio", { tone = if K.red then "reader_alert" else "reader_hit" })
-	end
-	emit_read({ plate = plate, hit = if kind == "hotlist" then detail else K.short,
-		kind = kind, model = model, cam = camera_of(car), total = total, hits = total_hits })
+	vise.events.emit("police.radio", { tone = if K.red then "reader_alert" else "reader_hit" })
+	vise.events.emit("police.reader", { plate = plate, hit = K.short, kind = kind, model = model, cam = camera_of(car),
+		total = total, hits = total_hits })
 	vise.events.emit("police.reader_track", { plate = plate, where = where, dist = dist })
 	local body = string.format("%s%s. %s. %s", plate, if model ~= nil then ", " .. model else "", detail, where)
 	if vise.events.emit("police.notify", { title = "Plate reader", body = body, kind = "call", short = plate .. "\n" .. K.short }) == 0 then
 		vise.events.emit("police.line", { text = "Plate reader: " .. body })
 	end
 	log(string.format("HIT %s (%s%s): %s; %s%s", plate, model or "model unknown", if run ~= nil and run ~= false then ", will run" else "", kind, where,
-		if kind == "bolo" and bolo ~= nil then " BOLO " .. tostring(bolo.id) else ""))
+		if bolo ~= nil then " BOLO " .. tostring(bolo.id) else ""))
 end
 
 -- One car, read once: its plate checked.
@@ -438,24 +419,18 @@ local function read(mine: string, me: string, car: string, now: number)
 	local known = Book.vehicles[plate]
 	local before = reads[plate]
 	local bolo, part = Book.bolo_for_plate(plate)
-	local flag = console.flag(plate)
 	local can_hit = driver ~= nil and hits[car] == nil and not claimed[car] and not stop_on and not chasing and hit_count() < HITS_MAX
 	local kind: string? = nil
 	if can_hit then
-		if forced ~= nil and KINDS[forced] ~= nil and forced ~= "bolo" and forced ~= "hotlist" then
+		if forced ~= nil and KINDS[forced] ~= nil and forced ~= "bolo" then
 			kind, forced = forced, nil
 		elseif bolo ~= nil then
 			kind = "bolo"
 		elseif known ~= nil and known.st == true and (before == nil or now - before.at > REREAD_S) then
 			kind = "stolen" -- a car the book has as stolen, still on the road
-		elseif flag ~= nil then
-			kind = "hotlist"
 		elseif known == nil and before == nil and now - last_hit_at >= QUIET_S and math.random(HIT_ONE_IN) == 1 then
 			kind = pick_kind()
 		end
-	end
-	if flag ~= nil and kind == "hotlist" then
-		bolo = flag; part = false
 	end
 	if kind ~= nil and driver ~= nil then
 		raise_hit(mine, car, driver, plate, model_of(car), kind, bolo, part)
@@ -464,12 +439,7 @@ local function read(mine: string, me: string, car: string, now: number)
 	if before == nil then
 		remember(plate, { stolen = known ~= nil and known.st == true, owner = if known ~= nil then known.o else nil, at = now })
 	end
-	if flag ~= nil then total_hits += 1 end
-	emit_read({ plate = plate, model = model_of(car), cam = camera_of(car), total = total, hits = total_hits,
-		kind = if flag ~= nil then "hotlist" else nil, hit = if flag ~= nil then flag.reason else nil })
-	if flag ~= nil and console.audio then
-		vise.events.emit("police.radio", { tone = "reader_alert" })
-	end
+	vise.events.emit("police.reader", { plate = plate, model = model_of(car), cam = camera_of(car), total = total, hits = total_hits })
 end
 
 local function scan()
@@ -537,9 +507,6 @@ local function scan()
 			end
 		end
 	end
-	if not ON or not console.reader or not console.powered or console.source ~= "Game" then
-		return
-	end
 	local left = PER_SCAN
 	for _, car in cars_near(x, y, z, RANGE_M) do
 		if left <= 0 then
@@ -559,6 +526,7 @@ end
 -- away, your way or not), the fastest car in that beam, your own speed and
 -- the road's limit. A stop locks the readings it began with until it's over.
 
+local DASH = S.dash_units ~= false
 local RADAR = S.traffic_radar ~= false
 local RADAR_MS = 300
 local RADAR_M = 60
@@ -571,62 +539,6 @@ local locked: { any }? = nil -- the readings a stop began with
 local limit_mps: number? = nil
 local samples = 0
 local limit_told = 0
-local demo_plates = {
-	{ "9GRT 118", "Vapid Dominator" }, { "3THY 517", "Vapid Stanier" },
-	{ "5XJA 294", "Bravado Buffalo" }, { "7AJA 391", "Declasse Akane" },
-}
-local practice_counts = { reads = 0, hits = 0 }
-local practice_last: { [string]: string } = {}
-local practice_at = -100
-local demo_index = 0
-
-local function practice_read(channel: string, plate: string, model: string)
-	local signature = plate .. "/" .. model
-	if practice_last[channel] == signature then return end
-	practice_last[channel] = signature
-	if plate == "" then return end
-	local flag = console.flag(plate)
-	practice_counts.reads += 1
-	if flag then practice_counts.hits += 1 end
-	local data = { plate = plate, model = model, cam = channel, total = practice_counts.reads, hits = practice_counts.hits,
-		kind = if flag then "hotlist" else nil, hit = if flag then flag.reason else nil }
-	console.record(data, read_time())
-	DashDisplay.reader(data, clock())
-	if flag and console.audio then vise.events.emit("police.radio", { tone = "reader_alert" }) end
-end
-
-local function practice_sample(): (any, number)
-	local manual = console.manual
-	local now = clock()
-	if console.source == "Manual" then
-		if console.reader then
-			practice_read("front", manual.front, manual.frontModel)
-			practice_read("rear", manual.rear, manual.rearModel)
-		end
-		return { speed = manual.target, fast = manual.fast, same = console.same, closing = true, signal = 5 }, manual.patrol
-	end
-	if console.reader and now - practice_at >= 3 then
-		practice_at = now
-		demo_index += 1
-		local item = demo_plates[(demo_index - 1) % #demo_plates + 1]
-		practice_read(if demo_index % 2 == 1 then "front" else "rear", item[1], item[2])
-	end
-	local t = now + (if console.front then 0 else 3) + (if console.same then 1 else 0)
-	local target = 22 + math.sin(t * 0.7) * 7
-	return { speed = target, fast = target + 6 + math.sin(t), same = console.same,
-		closing = math.cos(t) >= 0, signal = 3 + math.floor((math.sin(t) + 1) * 1.4) }, 16 + math.sin(now) * 3
-end
-
-local function publish(payload: any)
-	payload.console = {
-		powered = console.powered, metric = console.metric, reader = console.reader, front = console.front,
-		audio = console.audio, brightness = console.brightness, size = console.size, source = console.source, same = console.same,
-		manualLock = console.locked, listed = console.listed(), holds = table.clone(console.cameraHolds),
-		reads = if console.source == "Game" then total else practice_counts.reads,
-		hits = if console.source == "Game" then total_hits else practice_counts.hits,
-	}
-	vise.events.emit("police.radar", payload)
-end
 
 local function speed_of(e: string): number?
 	local ok, v = call("ENTITY::GET_ENTITY_SPEED", "h->f32", e)
@@ -637,27 +549,14 @@ local function radar_sample()
 	if not on_duty or not was_reading then
 		if radar_live then
 			radar_live = false
-			locked, console.locked, console.sample = nil, nil, nil
-			table.clear(console.cameraHolds)
-			table.clear(practice_last)
+			locked = nil
 			vise.events.emit("police.radar", { off = true })
 		end
 		return
 	end
 	radar_live = true
-	if not console.powered then
-		console.sample, locked = nil, nil
-		publish({ radar = RADAR })
-		return
-	end
-	if console.source ~= "Game" then
-		local target, patrol = practice_sample()
-		console.sample = if RADAR then target else nil
-		publish({ radar = RADAR, front = if console.front then target else nil, rear = if not console.front then target else nil, patrol = patrol })
-		return
-	end
 	if not RADAR then
-		publish({ radar = false })
+		vise.events.emit("police.radar", { radar = false })
 		return
 	end
 	local me = player_ped()
@@ -702,16 +601,12 @@ local function radar_sample()
 				if d > 3 and math.abs(dx * fy - dy * fx) <= BEAM_M + d * BEAM_WIDENS then
 					local sp = speed_of(car)
 					if sp ~= nil and sp >= MOVING_MPS then
-						local ox, oy = forward(car)
-						local same = ox == nil or oy == nil or ox * fx + oy * fy >= 0
-						if same == console.same then
-							local i = if along > 0 then 1 else 2
-							local t = near[i]
-							if t == nil or d < t.d then
-								near[i] = { d = d, speed = sp, same = same }
-							end
-							fastest[i] = math.max(fastest[i], sp)
+						local i = if along > 0 then 1 else 2
+						local t = near[i]
+						if t == nil or d < t.d then
+							near[i] = { car = car, d = d, speed = sp }
 						end
+						fastest[i] = math.max(fastest[i], sp)
 					end
 				end
 			end
@@ -721,10 +616,10 @@ local function radar_sample()
 	for i = 1, 2 do
 		local t = near[i]
 		if t ~= nil then
-			local closing = if i == 1 then (not t.same or t.speed < patrol - 0.3) else (t.same and t.speed > patrol + 0.3)
-			out[i] = { speed = t.speed, closing = closing, same = t.same,
-				fast = if fastest[i] > t.speed + 0.5 then fastest[i] else nil,
-				signal = math.clamp(math.ceil(5 * (1 - t.d / RADAR_M)), 1, 5) }
+			local ox, oy = forward(t.car)
+			local same = ox == nil or oy == nil or ox * fx + oy * fy >= 0
+			local closing = if i == 1 then (not same or t.speed < patrol - 0.3) else (same and t.speed > patrol + 0.3)
+			out[i] = { speed = t.speed, closing = closing, same = same, fast = if fastest[i] > t.speed + 0.5 then fastest[i] else nil }
 		end
 	end
 	if stop_on then
@@ -734,70 +629,7 @@ local function radar_sample()
 	else
 		locked = nil
 	end
-	console.sample = out[if console.front then 1 else 2]
-	publish({ front = out[1], rear = out[2], patrol = patrol, limit = limit_mps, lock = if stop_on then true else nil })
-end
-
-local BLOCK = table.clone(Util.LIST_BLOCK)
-for _, name in { "INPUT_VEH_ACCELERATE", "INPUT_VEH_BRAKE", "INPUT_VEH_EXIT", "INPUT_VEH_AIM", "INPUT_VEH_ATTACK", "INPUT_VEH_HORN" } do
-	table.insert(BLOCK, vise.joaat(name))
-end
-
--- L3 and R3 as the game reads them for scripts (a DualSense too; VISE's own pad read
--- is XInput only): SCRIPT_LS / FRONTEND_LS and SCRIPT_RS / FRONTEND_RS. The first
--- that reads down is logged once.
-local LS_READS = { 0xAADDC975, 0x43CDA5B0 }
-local RS_READS = { 0xD04E9FE2, 0x7DA48D2A }
-local stick_seen: { [number]: boolean } = {}
-local function stick_down(reads: { number }): boolean
-	for _, h in reads do
-		local ok, down = call("PAD::IS_CONTROL_PRESSED", "i32,u32->b", 0, h)
-		if ok and down == true then
-			if not stick_seen[h] then
-				stick_seen[h] = true
-				log(string.format("radar menu: the game's action 0x%08X reads down", h))
-			end
-			return true
-		end
-	end
-	return false
-end
-
-console = RadarConsole.new(vise, S, {
-	sticks = function(): boolean return stick_down(LS_READS) and stick_down(RS_READS) end,
-	camera = DashDisplay.camera,
-	update = function(action: string)
-		if action == "antenna" or action == "direction" then locked = nil end
-		radar_sample()
-	end,
-	clear_cameras = function()
-		table.clear(practice_last)
-		vise.events.emit("police.reader", { off = true })
-	end,
-	clear_history = function()
-		if console.source == "Game" then total, total_hits = 0, 0
-		else practice_counts.reads, practice_counts.hits = 0, 0 end
-		radar_sample()
-	end,
-	rescan = function() table.clear(seen); seen_n = 0 end,
-	refresh_practice = function()
-		table.clear(practice_last)
-		practice_at = -100
-		radar_sample()
-	end,
-	block_controls = function() Util.hold_back(call, BLOCK) end,
-})
-
-local function can_open_console(): boolean
-	local me = player_ped()
-	local mine = if me ~= nil then car_using(me) else nil
-	if mine == nil or not is_police_car(mine) then return false end
-	local sp = speed_of(mine)
-	return sp ~= nil and sp <= 4
-end
-
-local function controls_tick()
-	console.input(on_duty and was_reading, can_open_console)
+	vise.events.emit("police.radar", { front = out[1], rear = out[2], patrol = patrol, limit = limit_mps, lock = if stop_on then true else nil })
 end
 
 -- Events ---------------------------------------------------------------------------
@@ -811,7 +643,6 @@ vise.events.on("police.duty", function(p: any)
 			drop_hit(h, "off duty", false)
 		end
 		stop_on, chasing, was_reading = false, false, false
-		console.close()
 		vise.events.emit("police.reader", { off = true })
 		if total > 0 then
 			log(string.format("off duty: %d plates read, %d hits", total, total_hits))
@@ -862,7 +693,7 @@ on_local("police.plate_ask", function(p: any)
 	end
 end)
 on_local("police.reader_force", function(p: any)
-	if type(p) == "table" and type(p.kind) == "string" and KINDS[p.kind] ~= nil and p.kind ~= "hotlist" then
+	if type(p) == "table" and type(p.kind) == "string" and KINDS[p.kind] ~= nil then
 		forced = p.kind
 		log("forced: the next read is a " .. p.kind .. " hit")
 	end
@@ -875,16 +706,12 @@ on_local("police.suspect_car", function(p: any)
 	claimed[from_hex(p.car)] = if p.on == true then true else nil
 end)
 
-if not Util.every(vise.timer, SCAN_MS, scan, function(n: number, err: string)
+-- At its turn: the heavier jobs take a frame each (pace.luau).
+if not Util.every(vise.timer, SCAN_MS, function() Pace.run(vise.timer, "reader", scan) end, function(n: number, err: string)
 	log(string.format("a scan failed (%d so far): %s", n, err))
 end) then
 	log("no timer: the plate reader stays off")
 	return
-end
-if DASH then
-	Util.every(vise.timer, 1, controls_tick, function(n: number, err: string)
-		log(string.format("radar controls failed (%d so far): %s", n, err))
-	end)
 end
 if DASH and not Util.every(vise.timer, RADAR_MS, radar_sample, function(n: number, err: string)
 	log(string.format("a radar sample failed (%d so far): %s", n, err))

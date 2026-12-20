@@ -85,6 +85,7 @@ local BANK_CIVILIANS = {
 	"a_m_x_aa_localbeachpop_mixed_mixed_high_00", "a_f_x_aa_localbeachpop_mixed_mixed_high_00",
 }
 local People = require("viduty/people")
+local CrashKit = require("viduty/crash_kit")
 local Prompts = require("viduty/prompts")
 local Util = require("viduty/util")
 local CallPools: { [string]: { { name: string, male: boolean } } } = require("viduty/call_pools")
@@ -229,6 +230,7 @@ function Scene.new(ctx: any)
 	local function emit(event: string, payload: any): number
 		return vise.events.emit(event, payload)
 	end
+	local crash_kit = CrashKit.new({ call = call, log = log, vise = vise, position = ctx.position })
 
 	local function dist(ax: number, ay: number, bx: number, by: number): number
 		return math.sqrt((ax - bx) ^ 2 + (ay - by) ^ 2)
@@ -542,6 +544,7 @@ function Scene.new(ctx: any)
 	end
 
 	local act: (a: any, name: string, target: string?) -> ()
+	local turns: any = {} -- a call's turn (set further down, before engine.poll)
 	local response_clock: (d: number?) -> ()
 	local brought: (a: any) -> () -- someone walked back to whoever waited for them (set further down)
 
@@ -1895,6 +1898,21 @@ function Scene.new(ctx: any)
 		sc.bank_guards = count
 	end
 
+	-- The game keeps a model we asked for loaded until we say we're done with it: a made
+	-- (or failed) person's model is let go once no other person still to be made needs it.
+	-- Live 2026-12-16 after ~60 calls in one game nobody could be made at all, people
+	-- or animals, until a restart: every call's models had been kept.
+	local function release_model(sp: any)
+		if sp.model_released then return end
+		for _, other in sc.spawns or {} do
+			if other ~= sp and other.model == sp.model and other.ped == nil and other.failed == nil then
+				return
+			end
+		end
+		sp.model_released = true
+		call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", sp.model)
+	end
+
 	local function staging_tick()
 		local waiting = false
 		local slots = if sc.kind_key == "bank_heist" then 2 elseif sc.var.raid then 4 else math.huge
@@ -1907,6 +1925,9 @@ function Scene.new(ctx: any)
 				end
 				slots -= 1
 				spawn_tick(sp)
+				if sp.ped ~= nil or sp.failed ~= nil then
+					release_model(sp)
+				end
 				if sp.ped ~= nil then
 					local a = new_actor(sp.role, sp.ped, true)
 					a.model = sp.model
@@ -2051,6 +2072,7 @@ function Scene.new(ctx: any)
 		if sc.late then
 			n -= 1 -- too slow to an urgent call (the response clock)
 		end
+		n -= sc.turn_penalty or 0 -- a turn handled badly (turns: the victim left waiting)
 		if sc.wrong_arrest then
 			n = 1
 		end
@@ -2078,6 +2100,12 @@ function Scene.new(ctx: any)
 		local parts = { string.format("%s %s.", who, why) }
 		if sc.note ~= nil then
 			table.insert(parts, sc.note)
+		end
+		if sc.turn_note ~= nil then
+			table.insert(parts, sc.turn_note) -- the call's turn (turns)
+		end
+		if sc.var.crash then
+			table.insert(parts, if sc.coned then "You coned off the wreck and held traffic." else "The wreck was never coned off.")
 		end
 		if sc.clock_s ~= nil then
 			local took = if sc.clock_s >= 60 then string.format("%d min %02d s", sc.clock_s // 60, sc.clock_s % 60)
@@ -2230,9 +2258,199 @@ function Scene.new(ctx: any)
 		end
 	end
 
+	-- A Leonida call's alligator (weird_calls.luau, feature "gator"): made on arrival where
+	-- someone already stands (real ground) 6-25 m off, else at the place itself; it lazes about
+	-- there (wander in a 4 m area). A tarp prompt by it calms it (stands still; 35% it snaps:
+	-- you lose a quarter of your health, never below 40%); FWC (the caller's row) takes it
+	-- after FWC_S (a tarp halves the wait). Shot dead: poor. Gone (the model, the game): fair.
+	local GATOR_MODEL = "crr_alligator_american_m_00"
+	-- The creature (a variant's creature table, weird_calls.luau; default the gator): its model,
+	-- its name in the words, the map point's name, how often it bites (snap: close by; tarp: under
+	-- the tarp) and how bad (a share of your health).
+	local GATOR = { model = GATOR_MODEL, name = "gator", label = "Alligator", snap = 0.3, tarp = 0.35, bite = 0.2,
+		tarp_row = "Throw a tarp over the gator", taken = "FWC has the gator taped up and on the truck." }
+	local FWC_S = 45
+	local function gator_now(): number -- (incident_now is further down)
+		local stats = if vise.stats then vise.stats() else nil
+		if type(stats) == "table" and type(stats.uptime_ms) == "number" then return stats.uptime_ms end
+		return polls * 500
+	end
+	local function gator_tick(me: string, mx: number, my: number, mz: number)
+		local g = sc.gator
+		local cr = sc.var.creature or GATOR
+		if g == nil then
+			local x, y, z = sc.ax, sc.ay, sc.az
+			for _, p in people_near_anchor(28) do
+				if p.d >= 10 then
+					local px, py, pz = ctx.position(p.ped)
+					if px ~= nil and py ~= nil and pz ~= nil then
+						x, y, z = px, py, pz
+						break
+					end
+				end
+			end
+			local model = vise.mm3_64(cr.model)
+			local ok_m, known = call("STREAMING::IS_MODEL_VALID", "u64->b", model)
+			if not ok_m or known ~= true then
+				log(string.format("scene %d: the game doesn't know %s: an alligator instead", sc.id, cr.model))
+				model = vise.mm3_64(GATOR_MODEL)
+			end
+			g = { x = x, y = y, z = z + 0.1, model = model, polls = 0, heading = math.random() * 6.28,
+				role = cr.name, marker = "gator:" .. sc.id }
+			sc.gator = g
+			emit("police.map.set", { id = g.marker, kind = "point", x = x, y = y, z = z, name = cr.label, owner = "callouts" })
+			log(string.format("scene %d: the %s goes at %.1f %.1f %.1f", sc.id, cr.name, x, y, z))
+		end
+		if g.ped == nil and not g.failed then
+			spawn_tick(g)
+			if g.failed then
+				log(string.format("scene %d: no gator: %s", sc.id, tostring(g.failed)))
+				emit("police.map.clear", { id = g.marker, owner = "callouts" })
+				resolve("escaped", "The " .. cr.name .. " slipped away before you got to it. FWC will keep watch. Give Code 4 when ready.")
+			end
+			return
+		end
+		if g.ped == nil then return end
+		if not g.set then
+			g.set = true
+			call("PED::_BLOCK_PED_CLEANUP_FOR_TIME", "h,f32->", g.ped, KEEP_S)
+			-- Your group, events blocked (the lost dog's way): live 2026-12-16 the first gator
+			-- killed the homeowner on her way over to you.
+			local _, friendly = call("PED::GET_PED_RELATIONSHIP_GROUP_HASH", "h->u32", me)
+			if type(friendly) == "number" then
+				call("PED::SET_PED_RELATIONSHIP_GROUP_HASH", "h,u32->", g.ped, friendly)
+			end
+			call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", g.ped, true)
+			call("TASK::TASK_WANDER_IN_AREA", "h,v3,f32,f32,f32,b->", g.ped, g.x, g.y, g.z, 4.0, 2.0, 6.0, false)
+			ctx.notify(cr.label, "There it is. Keep people back, and call FWC from the " .. string.lower((sc.actors.caller or { label = "caller" }).label) .. "'s list.", "call")
+		end
+		if not valid(g.ped) or dead(g.ped) then
+			if g.prompt ~= nil then prompts.remove(g.prompt); g.prompt = nil end
+			emit("police.map.clear", { id = g.marker, owner = "callouts" })
+			if not g.taken then
+				sc.note = "The " .. cr.name .. " was killed. FWC would much rather have trapped it."
+				resolve("dead", "The " .. cr.name .. " is dead. Give Code 4 when ready.")
+			end
+			return
+		end
+		local x, y, z = ctx.position(g.ped)
+		if x == nil or y == nil or z == nil then return end
+		if polls % 10 == 0 then
+			emit("police.map.set", { id = g.marker, kind = "point", x = x, y = y, z = z, name = cr.label, owner = "callouts" })
+		end
+		local near = dist(mx, my, x, y)
+		-- Too close without a tarp: it may snap (once every 10 s at most).
+		if not g.tarped and near <= 2.5 and math.abs(mz - z) <= 2 and polls - (g.snapped or -100) >= 20 then
+			g.snapped = polls
+			if math.random() < cr.snap then
+				local h, m = health(me)
+				if h ~= nil and m ~= nil then
+					call("ENTITY::SET_ENTITY_HEALTH", "h,i32,h,b,b->", me, math.max(math.floor(m * 0.4), h - math.floor(m * cr.bite)),
+						EMPTY_HANDLE, false, false)
+				end
+				ctx.notify("It lunged at you!", "Back off, or get a tarp over it.", "call")
+				log(string.format("scene %d: the %s lunged at you", sc.id, cr.name))
+			end
+		end
+		if not g.tarped then
+			if g.prompt ~= nil and near > 6 then prompts.remove(g.prompt); g.prompt = nil end
+			if g.prompt == nil and near <= 5 and math.abs(mz - z) <= 2.5 then
+				g.prompt = prompts.make(x, y, z, cr.tarp_row)
+			end
+			if g.prompt ~= nil and near <= 5 and prompts.pressed(g.prompt) then
+				prompts.remove(g.prompt)
+				g.prompt = nil
+				g.tarped = true
+				add_clue("tarped")
+				call("TASK::TASK_STAND_STILL", "h,i32->", g.ped, -1)
+				if math.random() < cr.tarp then
+					local h, m = health(me)
+					if h ~= nil and m ~= nil then
+						call("ENTITY::SET_ENTITY_HEALTH", "h,i32,h,b,b->", me, math.max(math.floor(m * 0.4), h - math.floor(m * (cr.bite + 0.05))),
+							EMPTY_HANDLE, false, false)
+					end
+					ctx.notify("It snapped at you!", "Got the tarp on it anyway. It's calmer now.", "call")
+					log(string.format("scene %d: the %s snapped at you under the tarp", sc.id, cr.name))
+				else
+					ctx.notify("Tarp's on", "It's calmer in the dark. FWC will have an easier time.", "answer")
+				end
+				if sc.fwc_at ~= nil then
+					sc.fwc_at = gator_now() + math.max(5000, (sc.fwc_at - gator_now()) // 2)
+				end
+			end
+		end
+		if sc.fwc_at ~= nil and gator_now() >= sc.fwc_at then
+			g.taken = true
+			add_clue("trapped")
+			emit("police.map.clear", { id = g.marker, owner = "callouts" })
+			-- Taken away: out of sight, then under the ground (no delete native in the mod).
+			call("ENTITY::SET_ENTITY_VISIBLE", "h,b->", g.ped, false)
+			call("ENTITY::SET_ENTITY_COORDS_NO_OFFSET", "h,v3,b,b,b,f32->", g.ped, x, y, z - 40, false, false, false, 0.0)
+			-- Dead, the game clears it soon (left alive it kept its place in the game's people for good).
+			call("ENTITY::SET_ENTITY_HEALTH", "h,i32,h,b,b->", g.ped, 0, EMPTY_HANDLE, false, false)
+			log(string.format("scene %d: FWC took the %s", sc.id, cr.name))
+			resolve("cleared", cr.taken .. " Give Code 4 when ready.")
+		end
+	end
+
+	-- A crash call's wreck (crash_kit.luau): a prompt by it lays cones behind it and holds the
+	-- traffic coming up (backup.luau's scene traffic) until the tow takes it.
+	local function crash_tick(me: string, mx: number, my: number, mz: number)
+		crash_kit.poll()
+		-- The wreck towed away (or gone): the cones come up, the traffic goes.
+		if sc.coned and crash_kit.active() then
+			local wx, wy = nil, nil
+			if sc.car ~= nil and valid(sc.car) then wx, wy = ctx.position(sc.car) end
+			if wx == nil or dist(wx, wy, sc.coned_at[1], sc.coned_at[2]) > 15 then
+				crash_kit.clear("the wreck is gone")
+				emit("police.scene_traffic", { on = false })
+				ctx.notify("Scene clear", "The wreck is off the road. Cones picked up.", "call")
+			end
+		end
+		if not sc.arrived or not sc.var.crash or sc.coned or sc.car == nil or not valid(sc.car) then
+			if sc.crash_prompt ~= nil then prompts.remove(sc.crash_prompt); sc.crash_prompt = nil end
+			return
+		end
+		local x, y, z = ctx.position(sc.car)
+		if x == nil then return end
+		if not sc.wreck_marked then
+			-- Its back (where the cones start and the prompt is), apart from the car's own Look
+			-- prompt: live 2026-12-16 the two at the car's middle showed only the Look one.
+			sc.wreck_marked = true
+			local _, hd = call("ENTITY::GET_ENTITY_HEADING", "h->f32", sc.car)
+			local h = math.rad(if type(hd) == "number" then hd else 0)
+			sc.wreck_rear = { x + math.sin(h) * 3.2, y - math.cos(h) * 3.2, z }
+			emit("police.map.set", { id = "wreck:" .. sc.id, kind = "point", x = sc.wreck_rear[1], y = sc.wreck_rear[2], z = z,
+				name = "Wreck", owner = "callouts" })
+		end
+		local near = dist(mx, my, x, y)
+		if sc.crash_prompt ~= nil and near > 9 then prompts.remove(sc.crash_prompt); sc.crash_prompt = nil end
+		if sc.crash_prompt == nil and near <= 8 and math.abs(mz - z) <= 3 then
+			sc.crash_prompt = prompts.make(sc.wreck_rear[1], sc.wreck_rear[2], z, "Cone off the wreck")
+		end
+		if sc.crash_prompt ~= nil and near <= 8 and prompts.pressed(sc.crash_prompt) then
+			prompts.remove(sc.crash_prompt)
+			sc.crash_prompt = nil
+			local n, why = crash_kit.lay(sc.car)
+			if n > 0 then
+				sc.coned = true
+				sc.coned_at = { x, y }
+				emit("police.scene_traffic", { car = to_hex(sc.car), on = true })
+				ctx.notify("Scene secured", "Cones out behind the wreck; traffic is held back. Call a tow from the driver's list.", "call")
+				log(string.format("scene %d: you coned off the wreck", sc.id))
+			else
+				log(string.format("scene %d: no cones (%s)", sc.id, tostring(why)))
+			end
+		end
+	end
+
 	local function special_tick(me, mx, my, mz, d)
 		if not sc.arrived or sc.outcome ~= nil then return end
 		local feature = sc.var.feature
+		if feature == "gator" then
+			gator_tick(me, mx, my, mz)
+			return
+		end
 		if feature == "noise" then
 			if sc.noise_stopped ~= nil and d <= 30 and polls - sc.noise_stopped >= 12 then
 				add_clue("quiet")
@@ -2370,6 +2588,18 @@ function Scene.new(ctx: any)
 			return
 		end
 
+		if sc.crash_prompt ~= nil then prompts.remove(sc.crash_prompt) end
+		if sc.wreck_marked then emit("police.map.clear", { id = "wreck:" .. sc.id, owner = "callouts" }) end
+		if crash_kit.active() then
+			crash_kit.clear("the call ended")
+			emit("police.scene_traffic", { on = false })
+		end
+		local gator = sc.gator
+		if gator ~= nil then
+			if gator.prompt ~= nil then prompts.remove(gator.prompt) end
+			call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", gator.model)
+			emit("police.map.clear", { id = gator.marker, owner = "callouts" })
+		end
 		local pet = sc.pet
 		if pet ~= nil then
 			if pet.prompt ~= nil then prompts.remove(pet.prompt) end
@@ -2383,6 +2613,20 @@ function Scene.new(ctx: any)
 			end
 			call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", pet.model)
 			emit("police.map.clear", { id = pet.marker })
+		end
+		if sc.turn ~= nil and sc.turn.crowd ~= nil then
+			for _, ped in sc.turn.crowd do
+				if valid(ped) then
+					call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", ped, false)
+					call("TASK::TASK_WANDER_STANDARD", "h,f32,i32->", ped, 10.0, 0)
+				end
+			end
+		end
+		for _, sp in sc.spawns or {} do
+			if not sp.model_released then
+				sp.model_released = true
+				call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", sp.model)
+			end
 		end
 		for _, racer in sc.racers or {} do finish_racer(racer, "closed") end
 		if sc.search_area ~= nil then emit("police.call_area", { id = sc.search_area, on = false }) end
@@ -2569,13 +2813,14 @@ function Scene.new(ctx: any)
 
 	-- A crash call's car (var.at_car): the nearest empty, standing car near the
 	-- place that isn't a police car. Nil when there is none.
-	local function parked_car_at(ax: number, ay: number, az: number, for_recovery: boolean?): (string?, { string }?)
-		local best, best_entry, best_d = nil, nil, CAR_NEAR_M
+	local function parked_car_at(ax: number, ay: number, az: number, for_recovery: boolean?, within: number?): (string?, { string }?)
+		local reach = within or CAR_NEAR_M
+		local best, best_entry, best_d = nil, nil, reach
 		local ok_set, set = call("ITEMSETS::CREATE_ITEMSET", "b->i32", true)
 		if not ok_set then
 			return nil, nil
 		end
-		if call("ENTITY::_GET_ENTITIES_NEAR_POINT", "v3,f32,i32,i32->i32", ax, ay, az, CAR_NEAR_M, set, VEHICLES) then
+		if call("ENTITY::_GET_ENTITIES_NEAR_POINT", "v3,f32,i32,i32->i32", ax, ay, az, reach, set, VEHICLES) then
 			local ok_n, n = call("ITEMSETS::GET_ITEMSET_SIZE", "i32->i32", set)
 			for i = 0, math.min(if ok_n and type(n) == "number" then n else 0, 24) - 1 do
 				local ok_item, item = call("ITEMSETS::GET_INDEXED_ITEM_IN_ITEMSET", "i32,i32->i32", i, set)
@@ -2589,9 +2834,11 @@ function Scene.new(ctx: any)
 					local _, v = call("ENTITY::GET_ENTITY_SPEED", "h->f32", car)
 					local ok_m, model = call("ENTITY::GET_ENTITY_MODEL", "h->u64", car)
 					local entry = if ok_m and type(model) == "string" then Cars[string.upper(string.sub(model, 3))] else nil
-					local x, y = ctx.position(car)
+					local x, y, cz = ctx.position(car)
+					-- Same level only: live 2026-12-16 a DUI call's "crash" car was one parked in the
+					-- garage under the caller.
 					if not valid(driver) and law ~= true and type(v) == "number" and v < 0.5 and entry ~= nil and not CAR_SKIP[entry[1]]
-						and x ~= nil then
+						and x ~= nil and cz ~= nil and math.abs(cz - az) <= 3 then
 						if for_recovery then
 							local ok_empty, passengers = call("VEHICLE::GET_VEHICLE_NUMBER_OF_PASSENGERS", "h->i32", car)
 							local ok_mission, mission = call("ENTITY::IS_ENTITY_A_MISSION_ENTITY", "h->b", car)
@@ -2771,6 +3018,13 @@ function Scene.new(ctx: any)
 	end
 
 	-- An offered call accepted: the map, the records and the radio's Code 4 row hear of it now.
+	-- A call id for the remade calls (callkit.luau): one counter for both engines.
+	function engine.new_id(): number
+		next_id += 1
+		storage.set("next_id", next_id)
+		return next_id
+	end
+
 	function engine.accept()
 		if sc ~= nil and sc.offered then
 			sc.offered = false
@@ -3073,6 +3327,21 @@ function Scene.new(ctx: any)
 		if var.raid then
 			return sc.hint_text or "Find out what happened: talk to the people there.", true
 		end
+		local t = sc.turn
+		if t ~= nil and t.kind == "getaway" and (t.state == "to_car" or t.state == "getting_in") then
+			return if t.jack then fill("Stop the suspect: they're pulling a driver out of {car_a}!")
+				else fill("Stop the suspect before they get in {car_a}!"), false
+		elseif t ~= nil and t.kind == "getaway" and t.state == "driving" then
+			local s = sc.actors.suspect
+			if s ~= nil and not s.gone and not s.dead and not s.cuffed and not s.stopped then
+				return fill("Pursue {car_a}, plate starting {plate3} (marked): light them up to stop them."), false
+			end
+		elseif t ~= nil and t.kind == "collapse" and t.state == "down" then
+			local v = sc.actors.victim
+			if v ~= nil and not v.ems then
+				return string.format("The %s collapsed: call them an ambulance (their list or the radio).", low(v)), false
+			end
+		end
 		for _, a in sc.list do
 			if not a.gone and not a.dead and a.resisting == "flee" then
 				return string.format("Chase the %s: %s.", low(a), a.desc), false
@@ -3133,6 +3402,8 @@ function Scene.new(ctx: any)
 			end
 		end
 		log(string.format("scene %d: you're on scene", sc.id))
+		if sc.turn == nil then turns.pick() end -- (there before the first live poll)
+		turns.arrive()
 		emit("police.call_arrive", { id = sc.id })
 		emit("police.radio", { line = "onscene" })
 		for role, words in (var.arrive or {}) do
@@ -3340,6 +3611,606 @@ function Scene.new(ctx: any)
 			local text = table.concat(words, " and ")
 			ctx.notify("Dispatch", "Update: " .. string.upper(string.sub(text, 1, 1)) .. string.sub(text, 2) .. ".", "call")
 		end
+	end
+
+	-- Turns (calls rework, 2026-12-16; design on devboard card mxpgeb6w8os): about two calls in
+	-- three take a turn once you're there, and Dispatch hints at it on the way. A turn is picked
+	-- on the first poll of a call from what its variant has (a suspect, a victim), never the same
+	-- kind twice running:
+	--   getaway     the suspect runs to a parked car near and drives off in it (world.luau's
+	--               car theft, live: go to, enter, drive wander); traffic.luau knows the car
+	--               (police.suspect_car run = true): light them up and it's a pursuit.
+	--   accomplice  someone near was with them: once you stop or cuff the suspect, they rush
+	--               you or run (resist.luau's fight and flee).
+	--   collapse    the victim goes down 20-35 s in (act lie: hurt); the radio's Ambulance is
+	--               for them; left over TURN_WAIT_MS without one, the grade drops a step.
+	-- (2026-12-16, second batch)
+	--   armed       the suspect pulls a pistol (VISE::_GIVE_ITEM_TO_PED, live in the fight probe
+	--               2026-12-16) when you're close or 8-20 s in, and fights (act attack).
+	--   crowd       a few people near stop and film you (they face you all call); fire your gun
+	--               or the suspect dies and it's online (the grade drops a step).
+	--   hiding      a second suspect hides near (act hide); within HIDE_FOUND_M they run.
+	--   ambush      the call was a setup: near the caller, they and one more pull pistols.
+	local TURN_CHANCE = 0.65
+	local TURN_WAIT_MS = 90000
+	local GETAWAY_CAR_M = 60.0
+	local GETAWAY_SPEED = 26.0
+	local GETAWAY_FLAGS = 0x104083 -- world.luau's KEEP_SEAT_FLAGS (live)
+	local TURN_PISTOL = 0x5875B5DC
+	local ARMED_NEAR_M = 6.0
+	local HIDE_FOUND_M = 8.0
+	local AMBUSH_NEAR_M = 7.0
+	local last_turn: string? = nil
+	local forced_turn: string? = nil -- an AFK run's pick for the next call (engine.force_turn)
+
+	local function turn_fits(kind: string): boolean
+		local var = sc.var
+		if var.raid or var.feature ~= nil or (var.site ~= nil and not var.site.public) or var.no_suspect then
+			return false
+		end
+		local cast = table.concat(var.cast or {}, " ")
+		local has_suspect = string.find(cast, "suspect", 1, true) ~= nil
+		if kind == "getaway" then
+			return has_suspect and var.guilty ~= false and not var.at_car
+		elseif kind == "accomplice" then
+			return has_suspect and var.guilty ~= false
+		elseif kind == "collapse" then
+			return string.find(cast, "victim", 1, true) ~= nil
+		elseif kind == "armed" or kind == "hiding" then
+			return has_suspect and var.guilty ~= false
+		elseif kind == "crowd" then
+			return true
+		elseif kind == "ambush" then
+			return string.find(cast, "caller", 1, true) ~= nil and not var.at_car
+		end
+		return false
+	end
+
+	local TURN_UPDATES = {
+		getaway = { "Caller says the suspect keeps looking at the parked cars. Might try to drive off.",
+			"Update: caller thinks the suspect has car keys in hand. Watch the vehicles." },
+		accomplice = { "Update: caller says the suspect isn't alone. A second person was with them.",
+			"Caller reports someone hanging around who came with the suspect. Use caution." },
+		collapse = { "Update: the victim's hurt worse than first thought. Caller says they look unsteady.",
+			"Caller says the victim is pale and struggling. Expedite." },
+		armed = { "Update: caller thinks the suspect has something in their waistband. Possibly armed.",
+			"Caller reports a bulge under the suspect's shirt. Approach with caution." },
+		crowd = { "Update: we're getting more calls about this one. People are gathering.",
+			"Heads up, a crowd's forming at the scene. Expect phones out." },
+		hiding = { "Update: caller saw a second person duck out of sight nearby.",
+			"Caller says someone else ran and hid when they called us." },
+		ambush = { "Update: the caller hung up when we asked for a callback number.",
+			"Caller's number comes back to a burner phone. Use caution." },
+	}
+
+	function turns.pick()
+		sc.turn = { kind = "none", state = "off" }
+		local forced = forced_turn
+		forced_turn = nil
+		if forced ~= nil then
+			if forced ~= "none" and turn_fits(forced) then
+				sc.turn = { kind = forced, state = "primed", told = false }
+				last_turn = forced
+			end
+			log(string.format("scene %d: turn: %s (an AFK run's pick)", sc.id, sc.turn.kind))
+			return
+		end
+		if math.random() >= TURN_CHANCE then
+			log(string.format("scene %d: turn: none this call", sc.id))
+			return
+		end
+		local kinds = {}
+		for _, k in { "getaway", "getaway", "accomplice", "accomplice", "collapse", "collapse", "armed", "armed",
+			"crowd", "crowd", "hiding", "hiding", "ambush" } do
+			if k ~= last_turn and turn_fits(k) then
+				table.insert(kinds, k)
+			end
+		end
+		if #kinds == 0 then
+			log(string.format("scene %d: turn: none fits this call", sc.id))
+			return
+		end
+		local kind = kinds[math.random(#kinds)]
+		last_turn = kind
+		sc.turn = { kind = kind, state = "primed", told = false }
+		log(string.format("scene %d: turn: %s", sc.id, kind))
+	end
+
+	-- On the way: one update that hints at the turn (more than 40% of the way there).
+	local function turn_update(d: number)
+		local t = sc.turn
+		if t.told or t.kind == "none" then
+			return
+		end
+		sc.turn_d0 = sc.turn_d0 or d
+		if d > (sc.turn_d0 :: number) * 0.6 or d < ARRIVE_M * 1.5 then
+			return
+		end
+		t.told = true
+		local text = pick(TURN_UPDATES[t.kind])
+		emit("police.radio", { tone = "reader_alert" })
+		ctx.notify("Dispatch update", text, "call")
+		sc.hint_update = text
+		log(string.format("scene %d: turn update on the way (%.0f m out): %s", sc.id, d, text))
+	end
+
+	local function turn_actor(role: string): any
+		local a = sc.actors[role]
+		if a == nil or a.gone or not valid(a.ped) or dead(a.ped) then
+			return nil
+		end
+		return a
+	end
+
+	function turns.arrive()
+		local t = sc.turn
+		if t == nil or t.kind == "none" then
+			return
+		end
+		local now = incident_now()
+		if t.kind == "getaway" then
+			t.at = now + math.random(3000, 8000)
+		elseif t.kind == "collapse" then
+			t.at = now + math.random(20000, 35000)
+		elseif t.kind == "accomplice" then
+			local s = turn_actor("suspect")
+			local list = people_near_anchor(35)
+			for _, p in list do
+				if p.d >= 6 and s ~= nil and p.ped ~= s.ped then
+					local a = new_actor("accomplice", p.ped, false)
+					a.label = "Accomplice"
+					call("PED::_BLOCK_PED_CLEANUP_FOR_TIME", "h,f32->", a.ped, KEEP_S)
+					act(a, "watch", "suspect")
+					t.ped = a.ped
+					log(string.format("scene %d: turn: the accomplice is %s %.0f m off", sc.id, a.desc or "someone", p.d))
+					break
+				end
+			end
+			if t.ped == nil then
+				t.state = "off"
+				log(string.format("scene %d: turn: nobody near to be the accomplice", sc.id))
+			end
+		elseif t.kind == "armed" then
+			t.at = now + math.random(8000, 20000)
+		elseif t.kind == "ambush" then
+			t.at = now + math.random(15000, 30000)
+		elseif t.kind == "crowd" then
+			t.crowd = {}
+			for _, p in people_near_anchor(30) do
+				if p.d >= 4 and #t.crowd < 4 then
+					table.insert(t.crowd, p.ped)
+					call("PED::_BLOCK_PED_CLEANUP_FOR_TIME", "h,f32->", p.ped, KEEP_S)
+					call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", p.ped, true)
+				end
+			end
+			if #t.crowd == 0 then
+				t.state = "off"
+				log(string.format("scene %d: turn: nobody near for a crowd", sc.id))
+			else
+				ctx.notify("People are filming", "A crowd has their phones on you. Keep it by the book.", "call")
+				sc.turn_note = "A crowd filmed the whole call, and it was by the book."
+				log(string.format("scene %d: turn: a crowd of %d films you", sc.id, #t.crowd))
+			end
+		elseif t.kind == "hiding" then
+			local s = turn_actor("suspect")
+			for _, p in people_near_anchor(45) do
+				if p.d >= 15 and (s == nil or p.ped ~= s.ped) then
+					local a = new_actor("hider", p.ped, false)
+					a.label = "Second suspect"
+					-- Kept from the game's clean-up (live 2026-12-16 the game took one back: K9 found nobody).
+					call("PED::_BLOCK_PED_CLEANUP_FOR_TIME", "h,f32->", a.ped, KEEP_S)
+					act(a, "hide")
+					t.ped = a.ped
+					sc.turn_note = "A second suspect was hiding nearby; you never found them."
+					log(string.format("scene %d: turn: a second suspect hides %.0f m off (%s)", sc.id, p.d, a.desc or "someone"))
+					break
+				end
+			end
+			if t.ped == nil then
+				t.state = "off"
+				log(string.format("scene %d: turn: nobody near to be the second suspect", sc.id))
+			end
+		end
+	end
+
+	-- A pistol for someone the turn arms: the give is queued, so the gun is put in their hand
+	-- and loaded on a later poll (turn_draw).
+	local function turn_give_gun(ped: string)
+		local ok, r = call("VISE::_GIVE_ITEM_TO_PED", "h,u32,i32->i32", ped, TURN_PISTOL, 1)
+		log(string.format("scene %d: turn: a pistol given (%s)", sc.id, if ok then tostring(r) else "failed: " .. tostring(r)))
+	end
+	local function turn_draw(a: any)
+		local ok_a, ammo = call("WEAPON::GET_PED_AMMO_TYPE_FROM_WEAPON", "h,u32->u32", a.ped, TURN_PISTOL)
+		if ok_a and type(ammo) == "number" and ammo ~= 0 then
+			call("WEAPON::SET_PED_AMMO_BY_TYPE", "h,u32,i32,u32->", a.ped, ammo, 60, 0)
+		end
+		call("WEAPON::SET_CURRENT_PED_WEAPON", "h,u32,b,i32,b,b,i32->", a.ped, TURN_PISTOL, true, 0, false, false, 4)
+		join(a)
+		fight_attributes(a.ped, true)
+		act(a, "attack")
+		a.armed = true
+	end
+	local function near_you(ped: string): number
+		local me = ctx.player_ped()
+		if me == nil then
+			return math.huge
+		end
+		local mx, my = ctx.position(me)
+		local x, y = ctx.position(ped)
+		if mx == nil or my == nil or x == nil or y == nil then
+			return math.huge
+		end
+		return dist(mx, my, x, y)
+	end
+
+	-- A car for the getaway within GETAWAY_CAR_M: an empty parked one first (nearest), else one
+	-- with someone in it going slowly (they pull the driver out: TASK_ENTER_VEHICLE does).
+	local function getaway_car(sx: number, sy: number, sz: number): (string?, { string }?, boolean)
+		local best, best_entry, best_d, best_jack = nil, nil, math.huge, false
+		local ok_set, set = call("ITEMSETS::CREATE_ITEMSET", "b->i32", true)
+		if not ok_set then
+			return nil, nil, false
+		end
+		if call("ENTITY::_GET_ENTITIES_NEAR_POINT", "v3,f32,i32,i32->i32", sx, sy, sz, GETAWAY_CAR_M, set, VEHICLES) then
+			local ok_n, n = call("ITEMSETS::GET_ITEMSET_SIZE", "i32->i32", set)
+			for i = 0, math.min(if ok_n and type(n) == "number" then n else 0, 32) - 1 do
+				local ok_item, item = call("ITEMSETS::GET_INDEXED_ITEM_IN_ITEMSET", "i32,i32->i32", i, set)
+				local ok_v, car = false, nil
+				if ok_item then
+					ok_v, car = call("MISC::_GET_VEHICLE_FROM_INDEXED_ITEM", "i32->h", item)
+				end
+				if ok_v and valid(car) then
+					local _, driver = call("VEHICLE::GET_PED_IN_VEHICLE_SEAT", "h,i32->h", car, -1)
+					local _, law = call("VEHICLE::_IS_LAW_ENFORCEMENT_VEHICLE", "h->b", car)
+					local _, v = call("ENTITY::GET_ENTITY_SPEED", "h->f32", car)
+					local ok_m, model = call("ENTITY::GET_ENTITY_MODEL", "h->u64", car)
+					local entry = if ok_m and type(model) == "string" then Cars[string.upper(string.sub(model, 3))] else nil
+					local x, y, cz = ctx.position(car)
+					local jack = valid(driver)
+					local _, drivable = call("VEHICLE::IS_VEHICLE_DRIVEABLE", "h,b,b->b", car, false, false)
+					if not jack then
+						-- Parked means the engine's off: traffic stopped at a light can read as empty
+						-- (a stand-in driver) and pull away (live 2026-12-16: 29 m to 107 m in 6 s).
+						local _, running = call("VEHICLE::GET_IS_VEHICLE_ENGINE_RUNNING", "h->b", car)
+						if running ~= false then
+							drivable = false
+						end
+					end
+					if law ~= true and drivable == true and type(v) == "number" and v < (if jack then 6.0 else 0.5) and x ~= nil
+						and cz ~= nil and math.abs(cz - sz) <= 3 and (entry == nil or not CAR_SKIP[entry[1]]) and driver ~= ctx.player_ped() then
+						local d = dist(x, y, sx, sy) + (if jack then 25 else 0) -- an empty car is worth 25 m
+						if d < best_d then
+							best, best_entry, best_d, best_jack = car, entry, d, jack
+						end
+					end
+				end
+			end
+		end
+		call("ITEMSETS::DESTROY_ITEMSET", "i32->", set)
+		return best, best_entry, best_jack
+	end
+
+	local function turn_getaway_go(s: any)
+		local t = sc.turn
+		local sx, sy, sz = ctx.position(s.ped)
+		local car, entry, jack = nil, nil, false
+		if sx ~= nil and sy ~= nil and sz ~= nil then
+			car, entry, jack = getaway_car(sx, sy, sz)
+		end
+		if car == nil then
+			-- No car to take: they run on foot instead.
+			t.state = "done"
+			log(string.format("scene %d: turn: getaway: no parked car near; they run on foot", sc.id))
+			act(s, "run")
+			sc.suspect_away = true
+			ctx.notify("The suspect's running!", "They bolted. Go after them.", "call")
+			return
+		end
+		local cx, cy = ctx.position(car)
+		if cx == nil or sx == nil or dist(cx, cy, sx, sy) > GETAWAY_CAR_M then
+			t.state = "done"
+			act(s, "run")
+			sc.suspect_away = true
+			return
+		end
+		car_words(entry)
+		new_plate()
+		t.car, t.state, t.step_at, t.jack = car, "to_car", incident_now(), jack
+		act(s, "none")
+		call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", s.ped, true)
+		if not jack then
+			call("VEHICLE::SET_VEHICLE_DOORS_LOCKED", "h,i32->", car, 1) -- (a locked car: half the world's thefts never got in)
+		end
+		-- The enter task walks (runs, at 2.0) there itself.
+		call("TASK::TASK_ENTER_VEHICLE", "h,h,i32,i32,f32,i32->", s.ped, car, 30000, -1, 2.0, 0)
+		call("PED::SET_PED_KEEP_TASK", "h,b->", s.ped, true)
+		speak(s, "scared")
+		ctx.notify(if jack then "The suspect's carjacking someone!" else "The suspect's going for a car!",
+			fill(if jack then "They're pulling a driver out of {car_a}. Stop them!" else "They're running for {car_a}. Stop them before they get in!"), "call")
+		log(string.format("scene %d: turn: getaway: the suspect runs for %s %s %.0f m off", sc.id,
+			if jack then "an occupied" else "a parked", sc.vars.car, dist(cx, cy, sx, sy)))
+	end
+
+	local function turn_getaway_step(s: any)
+		local t = sc.turn
+		local car = t.car
+		if not valid(car) then
+			t.state = "done"
+			return
+		end
+		local now = incident_now()
+		if t.state == "to_car" then
+			local sx, sy = ctx.position(s.ped)
+			local cx, cy = ctx.position(car)
+			local d = if sx ~= nil and cx ~= nil then dist(sx, sy, cx, cy) else 99
+			if (now - t.step_at) % 3000 < 500 then
+				log(string.format("scene %d: turn: getaway: %.1f m from the car", sc.id, d))
+			end
+			if d <= 4.0 then
+				t.state, t.step_at = "getting_in", now
+			elseif now - t.step_at > 25000 then
+				t.state = "done"
+				act(s, "run")
+				log(string.format("scene %d: turn: getaway: never reached the car; runs on foot", sc.id))
+			elseif (now - t.step_at) % 4000 < 500 then
+				call("TASK::TASK_ENTER_VEHICLE", "h,h,i32,i32,f32,i32->", s.ped, car, 30000, -1, 2.0, 0)
+			end
+		elseif t.state == "getting_in" then
+			local _, at_wheel = call("VEHICLE::GET_PED_IN_VEHICLE_SEAT", "h,i32->h", car, -1)
+			if at_wheel == s.ped then
+				call("VEHICLE::SET_DISABLE_PRETEND_OCCUPANTS", "h,b->", car, true)
+				call("PED::SET_DRIVER_AGGRESSIVENESS", "h,f32->", s.ped, 1.0)
+				call("TASK::TASK_VEHICLE_DRIVE_WANDER", "h,h,f32,u32,b->", s.ped, car, GETAWAY_SPEED, GETAWAY_FLAGS, false)
+				emit("police.suspect_car", { car = to_hex(car), person = to_hex(s.ped), on = true, stolen = true, blip = false,
+					run = true, charge = "Vehicle theft" })
+				sc.suspect_away = true
+				t.state = "driving"
+				s.unseen = nil
+				s.marker = "suspect"
+				emit("police.call_person", { id = sc.id, person = to_hex(s.ped), role = "suspect", desc = s.desc, on = true })
+				sc.rows_dirty = true
+				emit("police.radio", { tone = "reader_alert" })
+				ctx.notify("Suspect fleeing in a car", fill("{Car_a}, plate starting {plate3}. Light them up to stop them: they'll run."), "call")
+				line(fill("The suspect is getting away in {car_a}, plate starting {plate3}."))
+				log(string.format("scene %d: turn: getaway: the suspect drives off (plate %s)", sc.id, sc.vars.plate or "?"))
+			elseif now - t.step_at > 7000 and not t.seated then
+				-- Still at the door after 7 s (stuck on the door, a lock): in they go.
+				local sx, sy = ctx.position(s.ped)
+				local cx, cy = ctx.position(car)
+				local near = sx ~= nil and cx ~= nil and dist(sx, sy, cx, cy) <= 4.0
+				local _, in_any = call("PED::IS_PED_IN_ANY_VEHICLE", "h,b,b,b->b", s.ped, false, true, false)
+				if not t.checked then
+					t.checked = true
+					log(string.format("scene %d: turn: getaway: 7 s at the car: %.1f m from it, in a car %s, someone at the wheel %s",
+						sc.id, if sx ~= nil and cx ~= nil then dist(sx, sy, cx, cy) else -1, tostring(in_any), tostring(valid(at_wheel))))
+				end
+				if near and in_any ~= true and not valid(at_wheel) then
+					t.seated = true
+					call("PED::SET_PED_INTO_VEHICLE", "h,h,i32->", s.ped, car, -1)
+					log(string.format("scene %d: turn: getaway: stuck at the door; seated", sc.id))
+				elseif now - t.step_at > 20000 then
+					t.state = "done"
+					act(s, "run")
+					log(string.format("scene %d: turn: getaway: couldn't get in; runs on foot", sc.id))
+				end
+			elseif now - t.step_at > 20000 then
+				t.state = "done"
+				act(s, "run")
+				log(string.format("scene %d: turn: getaway: couldn't get in; runs on foot", sc.id))
+			end
+		end
+	end
+
+	-- Every poll of a call (sc set): the pick, the update on the way, the turn's moment.
+	function turns.poll(d: number)
+		if sc.turn == nil then
+			turns.pick()
+		end
+		local t = sc.turn
+		if t.kind == "none" or t.state == "off" or t.state == "done" then
+			return
+		end
+		if not sc.arrived then
+			turn_update(d)
+			return
+		end
+		local now = incident_now()
+		if t.kind == "getaway" then
+			local s = turn_actor("suspect")
+			if s ~= nil and s.unseen then
+				return -- not found yet (a search call): the turn waits
+			end
+			if s == nil or s.cuffed or s.stopped or s.resisting then
+				if t.state ~= "primed" and t.state ~= "driving" then
+					log(string.format("scene %d: turn: getaway stopped before they got away", sc.id))
+					sc.turn_note = "Stopped the suspect before they could drive off."
+				end
+				if t.state ~= "driving" then t.state = "done" end
+				return
+			end
+			if t.state == "primed" and t.at ~= nil and now >= t.at then
+				turn_getaway_go(s)
+			elseif t.state == "to_car" or t.state == "getting_in" then
+				turn_getaway_step(s)
+			end
+		elseif t.kind == "armed" then
+			local s = turn_actor("suspect")
+			if s == nil or s.unseen then
+				if s == nil then t.state = "done" end
+				return
+			end
+			if t.state == "primed" and (s.cuffed or s.resisting) then
+				t.state = "done"
+				if s.cuffed then
+					sc.turn_note = "Cuffed the suspect before they could reach the gun they carried."
+				end
+				return
+			end
+			if t.state == "primed" and ((t.at ~= nil and now >= t.at) or near_you(s.ped) <= ARMED_NEAR_M) then
+				turn_give_gun(s.ped)
+				t.state, t.step_at = "drawing", now
+			elseif t.state == "drawing" and now - t.step_at >= 1500 then
+				t.state = "done"
+				turn_draw(s)
+				emit("police.radio", { tone = "reader_alert" })
+				ctx.notify("Gun!", "The suspect pulled a pistol. Take cover and take them down.", "call")
+				sc.turn_note = "The suspect pulled a gun."
+				log(string.format("scene %d: turn: the suspect draws a pistol %.0f m from you", sc.id, near_you(s.ped)))
+			end
+		elseif t.kind == "ambush" then
+			local c = turn_actor("caller")
+			if c == nil then
+				t.state = "done"
+				return
+			end
+			local d = near_you(c.ped)
+			if t.state == "primed" and (d <= AMBUSH_NEAR_M or (t.at ~= nil and now >= t.at and d <= 30)) then
+				turn_give_gun(c.ped)
+				t.gunmen = { c }
+				for _, p in people_near_anchor(25) do
+					if p.d >= 5 then
+						local g = new_actor("gunman", p.ped, false)
+						g.label = "Gunman"
+						turn_give_gun(g.ped)
+						table.insert(t.gunmen, g)
+						break
+					end
+				end
+				t.state, t.step_at = "drawing", now
+			elseif t.state == "drawing" and now - t.step_at >= 1500 then
+				t.state = "done"
+				for _, g in t.gunmen do
+					if valid(g.ped) then turn_draw(g) end
+				end
+				emit("police.radio", { tone = "reader_alert" })
+				ctx.notify("It's a setup!", "The caller's armed and not alone. Get to cover!", "call")
+				sc.turn_note = "The call was a setup: an ambush."
+				log(string.format("scene %d: turn: ambush: %d gunman(s) draw on you", sc.id, #t.gunmen))
+			end
+		elseif t.kind == "crowd" then
+			local me = ctx.player_ped()
+			if me ~= nil and not t.filmed then
+				local _, firing = call("PED::IS_PED_SHOOTING", "h->b", me)
+				local s = sc.actors.suspect
+				if firing == true or (s ~= nil and s.ped ~= nil and valid(s.ped) and dead(s.ped)) then
+					t.filmed = true
+					sc.turn_penalty = (sc.turn_penalty or 0) + 1
+					sc.turn_note = "A crowd filmed it all. The video's already online."
+					ctx.notify("It's on camera", "The crowd got that on video. Expect questions.", "call")
+					log(string.format("scene %d: turn: the crowd filmed force", sc.id))
+				end
+			end
+			if me ~= nil and polls % 8 == 0 then
+				local mx, my, mz = ctx.position(me)
+				if mx ~= nil then
+					for _, ped in t.crowd do
+						if valid(ped) and not dead(ped) then
+							call("TASK::TASK_TURN_PED_TO_FACE_COORD", "h,v3,i32->", ped, mx, my, mz, TURN_MS)
+						end
+					end
+				end
+			end
+		elseif t.kind == "hiding" then
+			local x = turn_actor("hider")
+			if x == nil then
+				t.state = "done"
+				return
+			end
+			if t.state == "primed" and near_you(x.ped) <= HIDE_FOUND_M then
+				t.state = "done"
+				join(x)
+				act(x, "run")
+				ctx.notify("Found the second one!", "They were hiding and now they're running. Get them.", "call")
+				sc.turn_note = "Found the second suspect hiding nearby."
+				log(string.format("scene %d: turn: the second suspect is found and runs", sc.id))
+			end
+		elseif t.kind == "collapse" then
+			local v = turn_actor("victim")
+			if v == nil then
+				t.state = "done"
+				return
+			end
+			if t.state == "primed" and t.at ~= nil and now >= t.at then
+				act(v, "lie")
+				v.asked.s_hurt = true -- plain to see: "Call them an ambulance" shows at once
+				speak(v, "hurt")
+				t.state, t.since = "down", now
+				sc.rows_dirty = true
+				ctx.notify("The " .. string.lower(v.label) .. " collapsed!", "Call them an ambulance from their list or the radio. They need help now.", "call")
+				log(string.format("scene %d: turn: the %s collapses", sc.id, v.label))
+			elseif t.state == "down" then
+				if v.ems then
+					t.state = "done"
+					sc.turn_note = "Got the " .. string.lower(v.label) .. " an ambulance in time."
+				elseif now - t.since > TURN_WAIT_MS then
+					t.state = "done"
+					sc.turn_penalty = (sc.turn_penalty or 0) + 1
+					sc.turn_note = "The " .. string.lower(v.label) .. " waited too long for an ambulance."
+					log(string.format("scene %d: turn: the %s waited too long", sc.id, v.label))
+				end
+			end
+		end
+	end
+
+	-- The accomplice makes their move once the suspect is stopped or cuffed.
+	function turns.event(event: string, a: any)
+		local t = sc.turn
+		if t == nil or t.kind ~= "accomplice" or t.state ~= "primed" or not sc.arrived or a.role ~= "suspect" then
+			return
+		end
+		if event ~= "police.order" and event ~= "police.hold" and event ~= "police.arrested" and event ~= "police.resist" then
+			return -- (stopped, cuffed, arrested, or the suspect runs or fights: the partner moves too)
+		end
+		local x = turn_actor("accomplice")
+		if x == nil then
+			t.state = "done"
+			return
+		end
+		t.state = "done"
+		join(x)
+		if math.random() < 0.6 then
+			fight_attributes(x.ped, true)
+			act(x, "attack")
+			ctx.notify("Behind you!", "The suspect's partner is coming at you. Take them down.", "call")
+			log(string.format("scene %d: turn: the accomplice attacks", sc.id))
+		else
+			act(x, "run")
+			ctx.notify("A second suspect is running!", "The suspect's partner just bolted. Go after them.", "call")
+			log(string.format("scene %d: turn: the accomplice runs", sc.id))
+		end
+		sc.turn_note = "The suspect had a partner on scene."
+	end
+
+	-- The radio's ambulance for the victim who collapsed (backup.luau's service result).
+	function turns.service(p: any)
+		local t = sc.turn
+		if t == nil or t.kind ~= "collapse" or t.state ~= "down" or type(p) ~= "table" or p.kind ~= "ems" then
+			return
+		end
+		local v = turn_actor("victim")
+		if v ~= nil and p.target == to_hex(v.ped) and p.success == true then
+			v.ems, v.hurt = true, false
+		end
+	end
+
+	-- Who's out of sight on this call (the K9 search looks for them): a hiding second
+	-- suspect, anyone a search call hasn't found yet.
+	function engine.hidden(): { string }
+		local out = {}
+		if sc == nil then
+			return out
+		end
+		for _, a in sc.list do
+			if not a.gone and valid(a.ped) and not dead(a.ped)
+				and (a.unseen or (a.role == "hider" and sc.turn ~= nil and sc.turn.state == "primed")) then
+				table.insert(out, a.ped)
+			end
+		end
+		return out
+	end
+
+	function engine.force_turn(kind: string)
+		forced_turn = kind
 	end
 
 	function engine.poll(list_open: boolean, line_free: boolean)
@@ -3606,6 +4477,9 @@ function Scene.new(ctx: any)
 			end
 		end
 		if sc == nil then return end
+		turns.poll(d)
+		if sc == nil then return end
+		if mz ~= nil then crash_tick(me, mx, my, mz) end
 		if sc.var.feature ~= nil and mz ~= nil then special_tick(me, mx, my, mz, d) end
 		if sc.var.raid and sc.var.site and sc.arrived and not sc.raid_began and mz ~= nil then
 			local inside = BankObjects.player_inside(call, me, sc.var.site.evidence[1], mx, my, mz, sc.entrance_open, sc.var.site.entrance_inside)
@@ -3871,7 +4745,13 @@ function Scene.new(ctx: any)
 			return nil
 		end
 		local step, todo, who = "route", "Get to the scene: follow the waypoint.", nil
-		if sc.stage == "resolved" then
+		local loose = false -- someone still running or fighting (a turn's partner, after the arrest)
+		for _, a in sc.list do
+			if a.resisting ~= nil and not a.gone and not a.dead and not a.cuffed then
+				loose = true
+			end
+		end
+		if sc.stage == "resolved" and not loose then
 			step, todo = "done", "Done here. Clear the call: Code 4 on the Dispatch panel."
 		elseif sc.arrived then
 			step = "scene"
@@ -4092,6 +4972,15 @@ function Scene.new(ctx: any)
 							line("Ask for the ambulance on the radio: {D-pad down (hold)|F5}.")
 						end
 						log(string.format("scene %d: an ambulance for the %s (%s)", sc.id, a.label, if sent > 0 then "asked" else "radio menu"))
+					elseif extra.does == "fwc" then
+						if sc.fwc_at == nil then
+							local wait = if sc.gator ~= nil and sc.gator.tarped then FWC_S // 2 else FWC_S
+							sc.fwc_at = incident_now() + wait * 1000
+							emit("police.radio", { tone = "reader_hit" })
+							ctx.notify("FWC on the way", string.format("A wildlife trapper is %d seconds out. Keep people back from the %s.", wait,
+								(sc.var.creature or GATOR).name), "call")
+							log(string.format("scene %d: FWC called (%d s)", sc.id, wait))
+						end
 					elseif extra.does == "tow" and valid(sc.car) then
 						emit("police.backup_ask", { kind = "tow", person = to_hex(sc.car) })
 						a.asked[key] = nil
@@ -4131,11 +5020,18 @@ function Scene.new(ctx: any)
 
 	-- What the other scripts did to someone in the scene.
 	function engine.service_result(p: any)
+		if sc ~= nil and sc.arrived then turns.service(p) end
 		if sc == nil or not sc.arrived or sc.outcome ~= nil or type(p) ~= "table" or p.kind ~= sc.var.service then
 			return
 		end
 		if p.kind == "tow" and sc.car ~= nil and p.target == to_hex(sc.car) then
-			if p.success == true then resolve("cleared", "Recovery confirmed. Give Code 4 when ready.") end
+			if p.success == true then
+				if crash_kit.active() then
+					crash_kit.clear("the tow took the car")
+					emit("police.scene_traffic", { on = false })
+				end
+				resolve("cleared", "Recovery confirmed. Give Code 4 when ready.")
+			end
 		elseif p.kind == "ems" then
 			for _, a in sc.list do
 				if a.role == sc.var.anchor and p.target == to_hex(a.ped) then
@@ -4168,6 +5064,27 @@ function Scene.new(ctx: any)
 		if a == nil then
 			return
 		end
+		if event == "police.k9_found" then
+			-- The K9 search found them (k9.luau): known now; with the dog on them, most give up.
+			seen_now(a)
+			local t = sc.turn
+			if t ~= nil and t.kind == "hiding" and t.state == "primed" and a.role == "hider" then
+				t.state = "done"
+				join(a)
+				sc.turn_note = "The K9 found the second suspect hiding nearby."
+			end
+			if a.role == "suspect" or a.role == "hider" then
+				join(a)
+				if math.random() < 0.7 then
+					act(a, "give_up")
+				else
+					act(a, "run")
+				end
+			end
+			log(string.format("scene %d: the K9 found the %s", sc.id, a.label or a.role))
+			return
+		end
+		turns.event(event, a)
 		local suspect = a.role == "suspect"
 		if a.unseen and (event == "police.order" or event == "police.resist" or event == "police.hold" or event == "police.arrested") then
 			seen_now(a) -- dealt with before they were "found"
@@ -4206,6 +5123,10 @@ function Scene.new(ctx: any)
 				if sc.var.feature == "fugitive" then save_fugitive(a) end
 				resolve("escaped", "The suspect got away.")
 				sc.note = "Description and direction passed to all units."
+			elseif a.role == "hider" then
+				a.gone = true
+				sc.turn_note = "The second suspect got away. Description passed to all units."
+				log(string.format("scene %d: the second suspect got away", sc.id))
 			end
 		elseif event == "police.frisk" then
 			if suspect and sc.var.find ~= nil then

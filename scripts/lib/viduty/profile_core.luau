@@ -168,6 +168,14 @@ Profile.ACTS = {
 	rights = { 1, "clean police work", "Read them their rights" },
 } :: { [string]: { any } }
 
+-- How fast the score moves: every change above is scaled by these as it's made. The ranks
+-- are 20-30 points wide, and at full size a few bookings or one bribe moved you a whole rank
+-- (user 2026-12-16: "WAYYY too quick"). Good work counts a quarter: about 25 bookings from
+-- By the Book to Trusted. Bad acts count 40%: falling stays quicker than climbing, but one
+-- bribe no longer drops a rank (about three do).
+Profile.GAIN_PACE = 0.25
+Profile.LOSS_PACE = 0.4
+
 local HOLD_TOL = 0.5 -- the game's score this far from ours is put back
 local CHAR_EVERY_S = 5 -- the character is read again this often
 local THREAT_S = 3 -- a weapon seen, a shot, an attack: counts this long
@@ -468,10 +476,12 @@ function Profile.new(ctx: Ctx): any
 		end
 		who()
 		local before = c.score()
-		local after = math.clamp(before + delta, MIN, MAX)
+		local scaled = delta * (if delta > 0 then Profile.GAIN_PACE else Profile.LOSS_PACE)
+		local after = math.clamp(before + scaled, MIN, MAX)
 		storage.set(score_key(), after)
 		local t0, t1 = Profile.tier_of(before), Profile.tier_of(after)
-		log(string.format("profile: %+d (%s): %.0f -> %.0f, %s", delta, detail or why, before, after, Profile.TIERS[t1].name))
+		log(string.format("profile: %+.2f (%s, %+d at full pace): %.1f -> %.1f, %s", scaled, detail or why, delta,
+			before, after, Profile.TIERS[t1].name))
 		if t0 ~= t1 then
 			ctx.notify(sentence(if char ~= nil then (char :: any).name else nil, t1, why), t1)
 		elseif line ~= nil then

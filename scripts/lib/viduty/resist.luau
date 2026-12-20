@@ -16,8 +16,13 @@ type Call = (name: string, sig: string, ...any) -> (boolean, any)
 
 local CATCH_M = 8.0 -- Order on a runner this close: they get on the ground
 local ESCAPE_M = 150.0 -- a runner this far away got away
-local GIVE_UP_HEALTH = 0.6 -- a fighter this hurt gives up on their own
-local HURT_HEALTH = 0.9 -- a fighter this hurt gives up when ordered
+-- 2026-12-17 (user: "they give up super easily"): was 0.6 on their own, 0.9 when ordered,
+-- the same for everyone. Now each fighter has their own grit: the health they give up at
+-- on their own (an armed one holds out longer), and an order only works on one already
+-- close to it.
+local GRIT_FIGHT_LOW, GRIT_FIGHT_HIGH = 0.22, 0.5
+local GRIT_ARMED_LOW, GRIT_ARMED_HIGH = 0.12, 0.35
+local ORDER_MARGIN = 0.15 -- an order makes them give up this much above their grit
 local LINE_EVERY = 4 -- the chase line, every this many ticks (2 s)
 local ARM_READS = 4 -- a weapon set can take a moment: read for this many ticks (2 s)
 local NO_INVENTORY = 0xFFFFFFFF -- _INVENTORY_GET_INVENTORY_ID_FROM_PED: none
@@ -64,13 +69,13 @@ export type Ctx = {
 	odds: number,
 }
 
-type Active = { how: string, ticks: number, tries: number, item: number?, arming: number, set: string? }
+type Active = { how: string, ticks: number, tries: number, item: number?, arming: number, set: string?, grit: number? }
 
 function Resist.new(ctx: Ctx)
 	local call, log, status, people, vise = ctx.call, ctx.log, ctx.status, ctx.people, ctx.vise
 	local decided: { [string]: string } = {} -- comply / flee / fight / armed
 	local active: { [string]: Active } = {}
-	local profiles: { [string]: { warrant: string?, kind: string?, raid_suspect: boolean? } } = {}
+	local profiles: { [string]: { warrant: string?, kind: string?, raid_suspect: boolean?, kit: boolean? } } = {}
 	local forced: string? = nil -- afk.resist: the next order's outcome (test runs)
 	local forced_set: string? = nil -- and "knife" or "gun" for an armed one
 
@@ -86,7 +91,7 @@ function Resist.new(ctx: Ctx)
 	end
 	vise.events.on("police.profile", function(p: any)
 		if type(p) == "table" and type(p.person) == "string" then
-			profiles[from_hex(p.person)] = { warrant = p.warrant, kind = p.kind, raid_suspect = p.raid_suspect }
+			profiles[from_hex(p.person)] = { warrant = p.warrant, kind = p.kind, raid_suspect = p.raid_suspect, kit = p.kit }
 		end
 	end)
 	vise.events.on("afk.resist", function(p: any)
@@ -225,7 +230,11 @@ function Resist.new(ctx: Ctx)
 	end
 
 	local function start(ped: string, person: string, how: string, set: string?)
-		local a: Active = { how = how, ticks = 0, tries = 0, arming = 0 }
+		local low, high = GRIT_FIGHT_LOW, GRIT_FIGHT_HIGH
+		if how == "armed" then
+			low, high = GRIT_ARMED_LOW, GRIT_ARMED_HIGH
+		end
+		local a: Active = { how = how, ticks = 0, tries = 0, arming = 0, grit = low + (high - low) * math.random() }
 		active[person] = a
 		if how == "flee" then
 			call("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", person, false)
@@ -307,13 +316,19 @@ function Resist.new(ctx: Ctx)
 				return "resisting"
 			end
 			local h = health(person)
-			if h < HURT_HEALTH then
+			local a_o = active[person]
+			if h < (if a_o ~= nil and a_o.grit ~= nil then a_o.grit else GRIT_FIGHT_HIGH) + ORDER_MARGIN then
 				finish(person, "ground")
 				status("Get on the ground!")
 				log(string.format("the fighter gave up when ordered (health %d%%)", math.floor(h * 100)))
 				return "ground"
 			end
 			status("They're still fighting. Subdue them first.")
+			return "resisting"
+		end
+		if profiles[person] ~= nil and profiles[person].kit == true then
+			-- A remade call's offender (callkit.luau): their own thinking answers an order.
+			vise.events.emit("police.kit_order", { person = to_hex(person) })
 			return "resisting"
 		end
 		local how = decided[person]
@@ -390,7 +405,7 @@ function Resist.new(ctx: Ctx)
 				end
 			end
 			local h = health(person)
-			if h < GIVE_UP_HEALTH then
+			if h < (a.grit or GRIT_FIGHT_HIGH) then
 				finish(person, "ground")
 				status("They gave up. Get on the ground!")
 				log(string.format("the fighter gave up (health %d%%)", math.floor(h * 100)))

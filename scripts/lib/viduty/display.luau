@@ -36,6 +36,7 @@ local UIKit = require("viduty/uikit")
 local Look = require("viduty/look")
 local Screens = require("viduty/screens")
 local Util = require("viduty/util")
+local Prof = require("viduty/prof")
 local Subtitles = require("viduty/subtitles") -- what's said out loud, one line at a time
 local Convo = require("viduty/convo") -- how the one you talk to comes across
 local Dash = require("viduty/dash") -- the radar and plate reader units, bottom right
@@ -104,7 +105,6 @@ local last_closed = -99 -- when the talk list last closed (now_s)
 local now_s = 0.0
 local last_s: number? = nil
 local lights_s = 0.0
-local seen_s = -math.huge -- when "ui_seen" was last written (see duty_since)
 -- Game frames against script ticks, logged now and then: a frame without a
 -- tick shows none of viDuty's screens (a flicker).
 local pace = { at = -1.0, frame = -1, ticks = -1, told = 0 }
@@ -137,6 +137,17 @@ local function unix(): number?
 		return math.floor(st.uptime_ms / 1000)
 	end
 	return nil
+end
+-- (2026-12-17: "ui_seen" was written every 10 s to tell a reload from a new game; every
+-- vise.storage.set rewrites the whole save file on the game's thread: 18-30 ms hitches
+-- seen live. The game's start time, now minus VISE's uptime, does that with no writes.)
+local function game_started(): number?
+	local t = unix()
+	local ok_s, st = pcall(vise_.stats)
+	if t == nil or not ok_s or type(st) ~= "table" or type(st.uptime_ms) ~= "number" then
+		return nil
+	end
+	return t - st.uptime_ms / 1000
 end
 
 local function call_native(name: string, sig: string, ...: any): (boolean, any, any, any)
@@ -820,6 +831,28 @@ local function draw_notes(dt: number)
 	end
 end
 
+-- A HUD function that fails is switched off for good by the kit (live 2026-12-16:
+-- one "not enough memory" in a busy chase and viDuty's screens were gone for the
+-- shift). So viDuty's HUD functions catch their own failures: that frame is lost,
+-- the failure is logged (a few times), the screens go on.
+local hud_fails = 0
+local function guarded(name: string, fn: (number) -> ()): (number) -> ()
+	local key = "ui draw " .. name -- (a piece of viduty.luau's cost lines)
+	return function(dt: number)
+		local t0 = Prof.now()
+		local ok, err = pcall(fn, dt)
+		Prof.span(key, t0)
+		if not ok then
+			hud_fails += 1
+			if hud_fails <= 5 or hud_fails % 100 == 0 then
+				pcall(function() -- out of memory, the log line may fail too
+					log(string.format("ui: a %s frame failed (%d so far): %s", name, hud_fails, tostring(err)))
+				end)
+			end
+		end
+	end
+end
+
 local function draw_hud(dt: number)
 	if L == nil then
 		return
@@ -902,18 +935,16 @@ end
 -- Every game tick ---------------------------------------------------------------------
 
 local function frame()
+	if hud_handle ~= nil and hud_handle.on == false then
+		-- switched off by the kit anyway (a failure it caught first): back on
+		hud_handle.on = true
+		log("ui: the kit had switched viDuty's screens off; back on")
+	end
 	local ok_s, st = pcall(vise_.stats)
 	local t = if ok_s and type(st) == "table" and type(st.uptime_ms) == "number" then st.uptime_ms / 1000 else now_s + 1 / 30
 	local dt = if last_s ~= nil then math.clamp(t - (last_s :: number), 0, 0.25) else 1 / 30
 	last_s = t
 	now_s = t
-	if on_duty and since_unix ~= nil and now_s - seen_s >= 10 then
-		seen_s = now_s
-		local u = unix()
-		if u ~= nil then
-			vise_.storage.set("ui_seen", u)
-		end
-	end
 	if pace.told < 20 then
 		local okf, f = call_native("0x030EFF3E882056A7", "->i32") -- MISC::GET_FRAME_COUNT, by hash as the kit sends it
 		local ticks = if ok_s and type(st) == "table" and type(st.ticks) == "number" then st.ticks else nil
@@ -939,9 +970,8 @@ local function frame()
 		local car = my_car(me())
 		if car ~= nil then
 			local ok_l, on = call_native("VEHICLE::IS_VEHICLE_SIREN_ON", "h->b", car)
-			local ok_a, audio = call_native("VEHICLE::IS_VEHICLE_SIREN_AUDIO_ON", "h->b", car)
 			lights = ok_l and on == true
-			siren = ok_a and audio == true
+			siren = Util.siren_heard(call_native, car, lights)
 		else
 			lights, siren = false, false
 		end
@@ -983,7 +1013,9 @@ local function frame()
 		hint_closed_at = nil
 		vise_.events.emit("police.hint_closed", {})
 	end
+	local t_kit = Prof.now()
 	local ok, why = UIKit.tick(dt)
+	Prof.span("ui kit tick", t_kit)
 	if not ok and not failed_draw then
 		failed_draw = true
 		log("ui: the kit's tick failed: " .. tostring(why))
@@ -1009,15 +1041,19 @@ local function listen()
 			-- start only counts when the shift was running a moment ago (a script
 			-- reload), never one left over from an earlier game.
 			local stored = vise_.storage.get("ui_since")
-			local seen = vise_.storage.get("ui_seen")
+			local stored_start = vise_.storage.get("ui_game_start")
 			local t = unix()
-			local recent = type(seen) == "number" and t ~= nil and seen <= t and t - seen < 60
-			if type(stored) == "number" and t ~= nil and stored <= t and recent then
+			local started = game_started()
+			local same_game = type(stored_start) == "number" and started ~= nil and math.abs(stored_start - started) < 5
+			if type(stored) == "number" and t ~= nil and stored <= t and same_game then
 				since_unix = stored
 			else
 				since_unix = t
 				if since_unix ~= nil then
 					vise_.storage.set("ui_since", since_unix)
+					if started ~= nil then
+						vise_.storage.set("ui_game_start", started)
+					end
 				end
 			end
 		elseif not on_duty and was then
@@ -1288,9 +1324,9 @@ local function start_dash_only(v: any): boolean
 		return false
 	end
 	local DL = Look.new(kit, "lightbar")
-	local ok, h = pcall(kit.hud, function(_dt: number)
+	local ok, h = pcall(kit.hud, guarded("radar and plate reader", function(_dt: number)
 		Dash.draw(DL, now_s)
-	end)
+	end))
 	if not ok then
 		log("ui: the kit's HUD didn't take the radar and plate reader: " .. tostring(h))
 		return false
@@ -1317,7 +1353,7 @@ local function start_dash_only(v: any): boolean
 		end
 	end, function(n: number, e: string)
 		log(string.format("ui: a radar and plate reader frame failed (%d so far): %s", n, e))
-	end)
+	end, "dash")
 end
 
 -- Starts it (police_duty, once, while loading). The part's vise: its bus and storage.
@@ -1339,7 +1375,7 @@ function Display.start(v: any, logger: (string) -> ())
 	end
 	UI = kit
 	L = Look.new(kit, STYLE)
-	local ok, h = pcall(kit.hud, draw_hud)
+	local ok, h = pcall(kit.hud, guarded("screens", draw_hud))
 	if not ok then
 		log("ui: the kit's HUD didn't take viDuty's screens: " .. tostring(h))
 		return
@@ -1350,7 +1386,7 @@ function Display.start(v: any, logger: (string) -> ())
 	-- fails) is lost and told on the next one, and the screens go on.
 	local ok_t = Util.every(v.timer, 1, frame, function(n: number, e: string)
 		log(string.format("ui: a frame failed (%d so far): %s", n, e))
-	end)
+	end, "screens")
 	local err = "no vise.timer.after"
 	if not ok_t then
 		log("ui: no timer for the screens (" .. tostring(err) .. "): the game's own cards and lists")

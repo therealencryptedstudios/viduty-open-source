@@ -74,6 +74,8 @@ local People = require("viduty/people")
 local Scene = require("viduty/scene")
 local Settings = require("viduty/settings")
 local Util = require("viduty/util")
+local Prof = require("viduty/prof")
+local Pace = require("viduty/pace")
 
 -- A {soonest, latest} pair of whole seconds from two settings, the right way
 -- round whatever the player set (math.random wants the smaller first).
@@ -221,6 +223,7 @@ type Call = {
 	officers: boolean,
 	landmark: boolean?,
 	seen: boolean?, -- a crime you saw on patrol, not a call
+	kit: boolean?, -- a remade call: runs on callkit.luau, not the old engine
 	anchor: string?, -- the place's person (for officers at the scene)
 	offered: boolean?, -- offered, not yet accepted: no waypoint, no scene
 	offer_until: number?, -- the time (secs) it goes to another unit
@@ -525,7 +528,12 @@ local function end_call(how: string, r: string?)
 end
 
 -- The scene (lib/viduty/scene.luau): what it needs from this part.
-local scene = Scene.new({
+local patrol_car: string? = nil -- your patrol car (patrol.luau's police.patrol_car)
+local scene_ctx: any = {
+	secs = secs,
+	patrol_car = function(): string?
+		return patrol_car
+	end,
 	call = call,
 	log = log,
 	vise = vise,
@@ -547,7 +555,58 @@ local scene = Scene.new({
 	ended = function(how: string, r: string?)
 		end_call(how, r)
 	end,
-})
+}
+local scene = Scene.new(scene_ctx)
+scene_ctx.new_id = scene.new_id
+-- The remade calls (lib/viduty/callkit.luau, the calls remake of 2026-12-16): the kinds
+-- marked `kit` in calls.luau run on it. Loaded when the first one starts (the script's
+-- memory is tight); E() is the engine the current call runs on.
+local kit: any = nil
+local function kit_engine(): any
+	if kit == nil then
+		local t0 = Prof.now()
+		kit = require("viduty/callkit").new(scene_ctx)
+		Prof.span("dispatch call kit load", t0)
+		log("the call kit is loaded")
+	end
+	return kit
+end
+-- The kit's files are read ahead, one a tick, while on duty with no call (2026-12-19
+-- live: the first remade call's tick took 35-42 ms, loading these and starting the
+-- call in one frame). Only require: kit_engine() still makes the kit when a call needs it.
+-- (each a literal require: VISE checks module names)
+type KitFile = { name: string, load: () -> any }
+local KIT_FILES: { KitFile } = {
+	{ name = "callkit_brain", load = function() return require("viduty/callkit_brain") end },
+	{ name = "callkit_sense", load = function() return require("viduty/callkit_sense") end },
+	{ name = "callkit", load = function() return require("viduty/callkit") end },
+}
+local KIND_FILES: { [string]: KitFile } = {
+	store_robbery = { name = "call_robbery", load = function() return require("viduty/call_robbery") end },
+}
+local WARM_AFTER_S = 15 -- on duty this long first (going on duty has its own work)
+local warm_at, warm_from = 1, nil :: number?
+local warm_times: { string } = {}
+local function warm_kit()
+	if warm_at == 1 and #warm_times == 0 then
+		for kind, file in KIND_FILES do
+			if Calls.ENABLED[kind] == true and Calls.KINDS[kind] ~= nil and Calls.KINDS[kind].kit == true then
+				table.insert(KIT_FILES, file)
+			end
+		end
+	end
+	local file = KIT_FILES[warm_at]
+	warm_at += 1
+	local t0 = Prof.now()
+	local ok = pcall(file.load)
+	table.insert(warm_times, string.format("%s %.1f%s", file.name, Prof.now() - t0, if ok then "" else " (failed)"))
+	if warm_at > #KIT_FILES then
+		log("the call kit's files read ahead, one a tick (ms): " .. table.concat(warm_times, ", "))
+	end
+end
+local function E(): any
+	return if current ~= nil and current.kit and kit ~= nil then kit else scene
+end
 ready_bank_bolo = function()
 	return Calls.KINDS.bank_heist ~= nil and scene.bank_bolo() ~= nil
 end
@@ -659,7 +718,7 @@ local function show_call(c: Call)
 	vise.events.emit("police.call", { title = c.title, code = c.code })
 	if Display.custom() then
 		-- viDuty's own screen: the call, where it is, the time to answer
-		local x, y, z = scene.where()
+		local x, y, z = E().where()
 		vise.events.emit("police.call_screen", { id = c.id, code = c.code, title = c.title, text = c.text,
 			offered = c.offered == true, seconds = if c.offered then OFFER_S else nil, answer_key = ANSWER_KEY, x = x, y = y, z = z })
 		if c.offered then
@@ -681,7 +740,7 @@ end
 -- The call is yours: busy, the waypoint, officers at an officer-needs-help scene.
 local function go_call(c: Call)
 	vise.events.emit("police.busy", { by = "callouts", on = true })
-	local x, y, z = scene.where()
+	local x, y, z = E().where()
 	if x ~= nil and y ~= nil and z ~= nil then
 		waypoint_on(c, x, y, z)
 		if c.officers and c.anchor ~= nil and not backup.scene(c.anchor, x, y, z) then
@@ -698,10 +757,10 @@ local function accept_call(c: Call, by: string)
 	c.offered = false
 	c.started = secs() -- the time to come counts from now
 	vise.events.emit("police.call_offer", { id = c.id, on = false })
-	scene.accept()
+	E().accept()
 	go_call(c)
 	if Display.custom() then
-		local x, y, z = scene.where()
+		local x, y, z = E().where()
 		vise.events.emit("police.call_screen", { id = c.id, code = c.code, title = c.title, text = c.text, offered = false,
 			x = x, y = y, z = z })
 	end
@@ -718,7 +777,7 @@ local function decline_call(c: Call, why: string)
 	log(string.format("call %d declined (%s): another unit takes it", c.id, why))
 	line("Dispatch: " .. c.title .. ": another unit has it.")
 	vise.events.emit("police.radio", { line = "call_cancel_2" }) -- "Cancel your response. Another unit has it."
-	scene.finish("declined")
+	E().finish("declined")
 end
 
 -- The key while a call is offered: a press accepts, held it declines.
@@ -770,10 +829,19 @@ local function start_call(kind_key: string?, variant_key: string?, offer: boolea
 		log("first call: no bank BOLO ready, an ordinary call instead")
 		kind_key, variant_key = nil, nil
 	end
-	local kind, variant = Calls.pick(kind_key, EMERGENCY_SHARE)
+	local picked, picked_variant = Calls.pick(kind_key, EMERGENCY_SHARE)
 	if bolo ~= nil then
-		kind, variant = "bank_bolo", "sighting"
-	elseif variant_key ~= nil and Calls.KINDS[kind].variants[variant_key] ~= nil then
+		picked, picked_variant = "bank_bolo", "sighting"
+	end
+	if picked == nil or picked_variant == nil then
+		-- No call switched on (the calls remake: Calls.ENABLED).
+		log("no call kinds switched on: nothing to send")
+		schedule(NEXT_CALL_S)
+		if requested then line("Dispatch has no calls for you right now.") end
+		return
+	end
+	local kind: string, variant: string = picked, picked_variant
+	if bolo == nil and variant_key ~= nil and Calls.KINDS[kind].variants[variant_key] ~= nil then
 		variant = variant_key
 	end
 	local fugitive = if kind == "fugitive_search" and variant == "sighting" then scene.fugitive_bolo() else nil
@@ -784,14 +852,21 @@ local function start_call(kind_key: string?, variant_key: string?, offer: boolea
 	local id, text, anchor, chosen_landmark
 	local px, py, pz = position(me)
 	if px == nil or py == nil or pz == nil then return end
-	if kind_key == nil and bolo == nil and Calls.KINDS.fugitive_search ~= nil then
+	local remade = bolo == nil and Calls.KINDS[kind].kit == true
+	if remade then
+		if variant_key ~= nil then
+			variant = variant_key -- (a test's cast words go through to the call)
+		end
+		id, text = kit_engine().begin(kind, variant, px, py, pz, offer)
+	end
+	if not remade and kind_key == nil and bolo == nil and Calls.KINDS.fugitive_search ~= nil then
 		local pending = scene.fugitive_bolo()
 		if pending ~= nil and (px - pending.x)^2 + (py - pending.y)^2 <= 850^2 then
 			fugitive, kind, variant = pending, "fugitive_search", "sighting"
 		end
 	end
 	local tried_public_site = false
-	for _ = 1, if kind_key ~= nil then 3 else 4 do
+	for _ = 1, if remade then 0 elseif kind_key ~= nil then 3 else 4 do
 		local spec = Calls.KINDS[kind].variants[variant]
 		local landmark, needs_landmark = Locations.pick(kind, px, py)
 		if fugitive ~= nil then
@@ -822,7 +897,9 @@ local function start_call(kind_key: string?, variant_key: string?, offer: boolea
 		end
 		if kind_key == nil then
 			bolo, fugitive = nil, nil
-			kind, variant = Calls.pick(nil, EMERGENCY_SHARE)
+			local k2, v2 = Calls.pick(nil, EMERGENCY_SHARE)
+			if k2 == nil or v2 == nil then break end
+			kind, variant = k2, v2
 		end
 	end
 	if id == nil or text == nil then
@@ -836,7 +913,7 @@ local function start_call(kind_key: string?, variant_key: string?, offer: boolea
 		return
 	end
 	local k = Calls.KINDS[kind]
-	local var = k.variants[variant]
+	local var = k.variants[variant] or {}
 	local c: Call = {
 		id = id,
 		kind = kind,
@@ -848,6 +925,7 @@ local function start_call(kind_key: string?, variant_key: string?, offer: boolea
 		officers = var.officers == true,
 		anchor = anchor,
 		landmark = chosen_landmark ~= nil,
+		kit = remade,
 	}
 	current = c
 	first_call_override_used = true
@@ -911,7 +989,7 @@ end
 -- The active-call panel (display.luau): the scene's brief, sent when it changes.
 local brief_said = ""
 local function send_brief()
-	local b = scene.brief()
+	local b = E().brief()
 	if b == nil then
 		return
 	end
@@ -932,21 +1010,21 @@ local function look(c: Call)
 	local _, down = call("ENTITY::IS_ENTITY_DEAD", "h->b", me)
 	if down == true then
 		log(string.format("call %d: you're down; the call is dropped", c.id))
-		scene.finish("dropped")
+		E().finish("dropped")
 		return
 	end
-	scene.poll(list_open, not backup.counting())
+	E().poll(list_open, not backup.counting())
 	if current ~= c then
 		brief_said = ""
 		return -- it ended in there
 	end
 	send_brief()
-	local x, y, z = scene.where()
+	local x, y, z = E().where()
 	local mx, my = position(me)
 	if x == nil or y == nil or z == nil or mx == nil or my == nil then
 		return
 	end
-	if scene.arrived() then
+	if E().arrived() then
 		waypoint_off(c)
 		return
 	end
@@ -957,7 +1035,7 @@ local function look(c: Call)
 	if d <= NEAR_LINE_M and not list_open and not backup.counting() then
 		line(c.title .. ": " .. where(me, x, y, mx, my), true)
 	end
-	if secs() - c.started >= GIVE_UP_S then
+	if not c.kit and secs() - c.started >= GIVE_UP_S then -- (a remade call has its own clock)
 		scene.finish("missed")
 	end
 end
@@ -1034,13 +1112,22 @@ end
 -- Events: handled in the tick (natives belong there), except the shift
 -- report, which police_duty waits for.
 local SCENE_EVENTS = { "police.order", "police.hold", "police.unhold", "police.released", "police.resist", "police.escaped",
-	"police.frisk", "police.id", "police.ticket", "police.arrested", "police.let_go", "police.booked" }
+	"police.frisk", "police.id", "police.ticket", "police.arrested", "police.let_go", "police.booked", "police.k9_found",
+	"police.kit_order", "police.officer_order" }
 local pending: { { event: string, person: string?, p: any } } = {}
 -- Events only the mod's own parts send: no VISE subscription (a script has 64).
 local on_local = vise.events.on_local or vise.events.on
 
 on_local("police.service_result", function(p: any)
 	scene.service_result(p)
+end)
+-- The K9 search asks who's hidden (k9.luau): the call's hidden people, as hex handles.
+on_local("police.k9_hidden", function(p: any)
+	if type(p) == "table" and type(p.hidden) == "table" then
+		for _, ped in E().hidden() do
+			table.insert(p.hidden, to_hex(ped))
+		end
+	end
 end)
 -- A crime you saw on patrol and stepped in on (the living world): claimed AT ONCE,
 -- in here, so the world lets its people go; the scene starts on the next tick.
@@ -1066,7 +1153,12 @@ for _, event in { "police.duty", "police.order", "police.stopped", "police.hold"
 		queue(event, p)
 	end)
 end
-for _, event in { "police.frisk", "police.scene_pick", "police.code4_ask", "police.call_answer", "police.request_scenario",
+on_local("police.patrol_car", function(p: any)
+	if type(p) == "table" and type(p.car) == "string" then
+		patrol_car = from_hex(p.car)
+	end
+end)
+for _, event in { "police.kit_order", "police.officer_order", "police.frisk", "police.k9_found", "police.scene_pick", "police.code4_ask", "police.call_answer", "police.request_scenario",
 	"police.dispatch_availability_set", "police.dispatch_request" } do
 	on_local(event, function(p: any)
 		queue(event, p)
@@ -1113,7 +1205,7 @@ local function handle(e: { event: string, person: string?, p: any })
 			schedule(FIRST_CALL_S) -- loaded while on duty
 		elseif not now then
 			if current ~= nil then
-				scene.finish("dropped")
+				E().finish("dropped")
 			end
 			if on_duty then
 				end_shift() -- off duty without a report (police_duty didn't ask)
@@ -1131,13 +1223,13 @@ local function handle(e: { event: string, person: string?, p: any })
 	elseif event == "afk.callout" and type(p) == "table" and type(p.pick) == "string" then
 		-- An AFK run's talk-list row (as police.scene_pick, which the parts send locally).
 		if person ~= nil then
-			scene.pick(person, p.pick)
+			E().pick(person, p.pick)
 		end
 	elseif event == "afk.callout" and type(p) == "table" and p.clear == true then
 		if current ~= nil and current.offered then
 			decline_call(current, "an AFK run")
 		elseif current ~= nil then
-			scene.code4("the radio") -- an AFK run clears its call (as police.code4_ask)
+			E().code4("the radio") -- an AFK run clears its call (as police.code4_ask)
 		end
 	elseif event == "afk.callout" then
 		if current ~= nil and current.offered then
@@ -1145,6 +1237,9 @@ local function handle(e: { event: string, person: string?, p: any })
 		end
 		if on_duty and current == nil and CALLS_ON then
 			local t = if type(p) == "table" then p else {}
+			if type(t.turn) == "string" then
+				scene.force_turn(t.turn) -- an AFK run's turn for this call (scene.luau turns)
+			end
 			start_call(if type(t.kind) == "string" then t.kind else nil, if type(t.variant) == "string" then t.variant else nil)
 		end
 	elseif event == "police.dispatch_availability_set" and on_duty then
@@ -1191,11 +1286,11 @@ local function handle(e: { event: string, person: string?, p: any })
 		end
 	elseif event == "police.code4_ask" then
 		if current ~= nil and not current.offered then
-			scene.code4("the radio")
+			E().code4("the radio")
 		end
 	elseif event == "police.scene_pick" then
 		if person ~= nil and type(p) == "table" and type(p.button) == "string" then
-			scene.pick(person, p.button)
+			E().pick(person, p.button)
 		end
 	elseif person ~= nil then
 		if event == "police.order" or event == "police.stopped" or event == "police.hold" then
@@ -1214,7 +1309,7 @@ local function handle(e: { event: string, person: string?, p: any })
 		end
 		save()
 		if current ~= nil and not current.offered and table.find(SCENE_EVENTS, event) ~= nil then
-			scene.event(event, person, p)
+			E().event(event, person, p)
 		end
 	end
 end
@@ -1231,7 +1326,7 @@ if vise.timer ~= nil then
 	pcall(vise.timer.every, COST_EVERY_MS, function()
 		if cost_ticks > 0 then
 			log(string.format("cost: %.1f ticks/s, %.1f natives a tick, at most %d (%s)", cost_ticks / (COST_EVERY_MS / 1000),
-				cost_natives / cost_ticks, cost_max, scene.describe()))
+				cost_natives / cost_ticks, cost_max, E().describe()))
 		end
 		cost_ticks, cost_natives, cost_max = 0, 0, 0
 	end)
@@ -1253,6 +1348,9 @@ vise.on_tick(function()
 			phone_label_all()
 		end
 		scene.clean_saved()
+		if vise.storage.get("kit_people") ~= nil then
+			kit_engine().clean_saved()
+		end
 		log("loaded: " .. (if on_duty then "on duty" else "off duty") .. "; shift so far: " .. summary(shift))
 		vise.events.emit("police.ask_stopped", {})
 	end
@@ -1263,29 +1361,46 @@ vise.on_tick(function()
 	while #phone_later > 0 do
 		phone(table.remove(phone_later, 1))
 	end
-	backup.tick()
+	Prof.call("dispatch backup", backup.tick)
 	if ticks % LOOK_EVERY == 0 then
+		local t_scene = Prof.now()
 		scene.poll_dye_packs()
 		scene.restore_entrances()
+		Prof.span("dispatch dye packs, entrances", t_scene)
 	end
+	-- (viduty.luau's cost lines: what is going on)
+	Prof.state.call = if current == nil then nil elseif current.offered then "offered" else "on"
+	Prof.state.pursuit = chasing
 	if on_duty then
 		local c = current
-		scene.poll_glass(ticks, ticks % LOOK_EVERY == 0)
+		Prof.call("dispatch glass", scene.poll_glass, ticks, ticks % LOOK_EVERY == 0)
 		if c ~= nil then
 			if c.offered then
 				answer_key(c)
 				if current == c and c.offered and secs() >= (c.offer_until or 0) then
 					decline_call(c, "no answer")
 				end
-			elseif ticks % LOOK_EVERY == 0 then
-				look(c)
+			else
+				if c.kit and kit ~= nil then
+					Prof.call("dispatch call kit", kit.tick) -- (its people think by the clock, not the tick count)
+				end
+				if current == c and ticks % LOOK_EVERY == 0 then
+					Prof.call("dispatch look at call", look, c)
+				end
 			end
 		elseif available_for_calls and next_call_at ~= nil and secs() >= next_call_at and CALLS_ON then
 			prune_busy()
 			if next(busy) ~= nil or chasing then
 				schedule({ RETRY_S, RETRY_S }) -- busy with someone, or a pursuit: later
 			else
-				start_call(nil, nil, true) -- offered: you accept or decline it
+				Prof.call("dispatch new call", start_call, nil, nil, true) -- offered: you accept or decline it
+			end
+		elseif kit == nil and warm_at <= #KIT_FILES and CALLS_ON and not chasing then
+			if warm_from == nil then
+				warm_from = secs() + WARM_AFTER_S
+			elseif secs() >= warm_from and Pace.turn("dispatch kit files") then
+				warm_kit()
+				Pace.done()
 			end
 		end
 	end

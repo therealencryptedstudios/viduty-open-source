@@ -1,9 +1,24 @@
 --!strict
--- Vehicle radar and plate reader at the bottom right while you're on duty in a
--- police car. The housing is one sheet, icons/viduty_vehicle_radar.png (its
--- design: assets/cockpit-radar/radar.html); every live readout is drawn over
--- it from police.radar / police.reader (reader.luau). radar_console.luau is
--- its menu (F9 / L3 + R3); the size there scales it on top of dash_scale.
+-- viDuty: the dash units at the bottom right while you're on duty in a police
+-- car (require("viduty/dash")): the NEST Harrier 2X radar and, above it, the
+-- NEST Osprey plate reader.
+--   radar   front and rear antenna: the target's speed (red; flashes over the
+--           road's limit), an arrow for closing or going away, Same or Opp
+--           (its way), the fastest car in the beam (amber); your own speed
+--           (green), the road's limit (amber), Lock while a stop has the reading
+--   reader  the front and rear camera's last plate on a Leonida plate, the
+--           car, CLEAR or what the hit is; a hit holds its camera, flashes it
+--           red and says on the bottom line which list it's on and where the
+--           car is; the READ lamp blinks with every read, HIT with a hit
+-- Pictures: one sheet, icons/dash_units.png (tools/ui/dash_units.html, at
+-- 2x); the digits, the plates' numbers and the words are drawn over them.
+-- display.luau hands it the events and draws it last, in the pieces the
+-- screens and notes left (each letter is one): short of room it leaves out
+-- the words first, then the reader's plates; never half a word.
+--   police.radar        {off} | {radar = false} | {front?, rear?, patrol, limit?, lock?}   reader.luau, ~3 a second
+--                       an antenna: {speed, closing, same, fast?} (m/s)
+--   police.reader       {plate, model?, cam?, kind?, total?, hits?} a read | {off}
+--   police.reader_track {plate, where?, dist?} | {plate, gone} | {plate, stopped}   a hit's car
 local Settings = require("viduty/settings")
 
 local Dash = {}
@@ -14,50 +29,84 @@ local RADAR_ON = S.traffic_radar ~= false
 local METRIC = S.traffic_radar_metric == true
 local SCALE = math.clamp(tonumber(S.dash_scale) or 1, 0.6, 1.4)
 
-local SHEET = "lib/viduty/icons/viduty_vehicle_radar.png"
-local WIDTH, COMBINED_HEIGHT, READER_HEIGHT, RADAR_HEIGHT = 600, 326, 180, 224
--- Atlas coordinates are in design units, half the texture resolution.
-local function uv(x: number, y: number, w: number, h: number): { number }
-	return { x / 1024, y / 1024, (x + w) / 1024, (y + h) / 1024 }
-end
-local COMBINED_UV = uv(0, 0, WIDTH, COMBINED_HEIGHT)
-local RADAR_UV = uv(0, 520, WIDTH, RADAR_HEIGHT)
-local READER_UV = uv(0, 330, WIDTH, READER_HEIGHT)
-local DIGIT_UV: { [number]: { number } } = {}
-for i = 0, 10 do
-	DIGIT_UV[i] = uv(620 + i * 24, 2, 24, 40) -- 0-9 and dash
-end
-
-local PIECES = 352 -- of the kit's 360 pieces per frame
-local ALIVE_S = 1.5
-local HOLD_S = 45
-local FLASH_S = 8
-local READ_BLINK_S = 0.25
-local OVER_MPS = 2.2
-
-local RED = { 255, 71, 65, 1 }
-local DIM_RED = { 255, 71, 65, 0.35 }
-local DIM_AMBER = { 255, 187, 69, 0.4 }
-local AMBER = { 255, 187, 69, 1 }
-local GREEN = { 67, 242, 143, 1 }
-local WHITE = { 230, 245, 255, 1 }
-local QUIET = { 167, 185, 207, 1 }
-
-local HITS: { [string]: { string } } = {
-	stolen = { "STOLEN", "STOLEN VEHICLES" },
-	wanted = { "WANTED", "WANTED PERSONS" },
-	bolo = { "BOLO", "BOLO MATCH" },
-	hotlist = { "HOTLIST", "RADAR HOTLIST" },
-	suspended = { "SUSPENDED", "DMV: SUSPENDED LICENCE" },
-	expired = { "EXPIRED", "DMV: EXPIRED REGISTRATION" },
-	uninsured = { "NO INS", "DMV: NO INSURANCE ON FILE" },
+local SHEET = "lib/viduty/icons/dash_units.png"
+local AW, AH = 1024, 512 -- the sheet in its own units (the picture is twice that)
+local CELL = {
+	radar = { 0, 0, 540, 160 }, reader = { 0, 170, 460, 190 }, plate = { 560, 0, 150, 76 },
+	glow = { 820, 90, 24, 24 }, arrow = { 852, 96, 12, 9 }, halo = { 870, 90, 64, 40 },
 }
-local RED_KINDS = { stolen = true, wanted = true, bolo = true, hotlist = true }
+local RADAR_W, RADAR_H = 540, 160
+local READER_W, READER_H = 460, 190
+local MARGIN_X, MARGIN_Y, GAP = 28, 24, 10
+local PIECES = 352 -- of the kit's 360 a frame (screens.luau's)
+local RADAR_MOST = 36 -- the radar's pieces, every lamp and digit lit
+local ALIVE_S = 1.5 -- no radar sample for this long: you left the car
+local HOLD_S = 45 -- a hit holds its camera this long at most
+local FLASH_S = 8 -- and flashes this long
+local READ_BLINK_S = 0.25
+local OVER_MPS = 2.2 -- the target flashes this far over the limit (5 mph)
+
+local function rgb(r: number, g: number, b: number, a: number?): { number }
+	return { r, g, b, a or 1 }
+end
+local function fade(c: { number }, a: number): { number }
+	return { c[1], c[2], c[3], (c[4] or 1) * a }
+end
+local RED, AMBER, GREEN = rgb(255, 54, 36), rgb(255, 146, 28), rgb(70, 255, 120)
+local LED_RED, LED_GREEN, LED_AMBER = rgb(255, 70, 60), rgb(80, 255, 130), rgb(255, 170, 40)
+local PLATE_INK = rgb(26, 40, 84)
+-- made once, not every frame (the script's memory is 8 MiB)
+local FADED: { [any]: { [number]: { number } } } = {}
+local function faded(c: { number }, a: number): { number }
+	local by = FADED[c]
+	if by == nil then
+		by = {}
+		FADED[c] = by
+	end
+	local f = by[a]
+	if f == nil then
+		f = fade(c, a)
+		by[a] = f
+	end
+	return f
+end
+local DIGIT: { [number]: { number } } = {}
+for i = 0, 10 do
+	DIGIT[i] = { 560 + i * 24, 90, 24, 40 } -- 0-9, then "-"
+end
+local UVS: { [any]: { number } } = {}
+local UVS_TURNED: { [any]: { number } } = {}
+local function uv_of(c: { number }, turned: boolean?): { number }
+	local cache = if turned then UVS_TURNED else UVS
+	local uv = cache[c]
+	if uv == nil then
+		uv = { c[1] / AW, c[2] / AH, (c[1] + c[3]) / AW, (c[2] + c[4]) / AH }
+		if turned then
+			uv = { uv[3], uv[4], uv[1], uv[2] } -- turned round
+		end
+		cache[c] = uv
+	end
+	return uv
+end
+local WORDS = rgb(225, 228, 234)
+local QUIET = rgb(150, 156, 166)
+
+-- What each hit says: on its camera, the list it is on (the bottom line), and
+-- on its camera when the frame is short of pieces.
+local HITS: { [string]: { string } } = {
+	stolen = { "HIT  ·  STOLEN VEHICLE", "STOLEN VEHICLES", "STOLEN" },
+	wanted = { "HIT  ·  OWNER WANTED", "WANTED PERSONS", "WANTED" },
+	bolo = { "HIT  ·  BOLO MATCH", "BOLO", "BOLO" },
+	suspended = { "LICENCE SUSPENDED", "DMV: SUSPENDED LICENCE", "SUSPENDED" },
+	expired = { "REG EXPIRED", "DMV: EXPIRED REGISTRATION", "EXPIRED" },
+	uninsured = { "NO INSURANCE", "DMV: NO INSURANCE ON FILE", "NO INS" },
+}
+local RED_KINDS = { stolen = true, wanted = true, bolo = true }
 
 -- State --------------------------------------------------------------------------
 
-type Cam = { plate: string, model: string?, kind: string?, reason: string? }
-type Hit = { plate: string, kind: string, cam: string, at: number, where: string?, dist: number?, reason: string? }
+type Cam = { plate: string, model: string?, kind: string?, at: number }
+type Hit = { plate: string, kind: string, cam: string, at: number, where: string?, dist: number?, held: boolean }
 
 local radar: any = nil -- the last police.radar sample
 local radar_at = -99.0
@@ -65,10 +114,6 @@ local cams: { [string]: Cam? } = { front = nil, rear = nil }
 local hit: Hit? = nil
 local reads, hits = 0, 0
 local read_at = -99.0
-
-function Dash.camera(name: string): Cam?
-	return cams[name]
-end
 
 local function clear()
 	radar, radar_at = nil, -99
@@ -119,23 +164,24 @@ function Dash.reader(p: any, now: number)
 	local kind = if type(p.kind) == "string" and HITS[p.kind] ~= nil then p.kind else nil
 	local model = if type(p.model) == "string" then p.model else nil
 	local h = hit
-	local reason = if type(p.hit) == "string" then p.hit else nil
 	if kind ~= nil then
-		hit = { plate = p.plate, kind = kind, cam = cam, at = now, where = nil, dist = nil, reason = reason }
-	elseif h ~= nil and h.cam == cam and now - h.at < HOLD_S then
+		cams[cam] = { plate = p.plate, model = model, kind = kind, at = now }
+		hit = { plate = p.plate, kind = kind, cam = cam, at = now, where = nil, dist = nil, held = true }
+		return
+	end
+	if h ~= nil and h.held and h.cam == cam and now - h.at < HOLD_S then
 		return -- a hit holds its camera
 	end
-	cams[cam] = { plate = p.plate, model = model, kind = kind, reason = reason }
+	cams[cam] = { plate = p.plate, model = model, kind = nil, at = now }
 end
 
 function Dash.track(p: any, _now: number)
 	local h = hit
-	local console = if radar ~= nil then radar.console else nil
-	if console ~= nil and console.source ~= "Game" then return end
 	if type(p) ~= "table" or h == nil or p.plate ~= h.plate then
 		return
 	end
 	if p.gone == true or p.stopped == true then
+		h.held = false
 		hit = nil
 		return
 	end
@@ -147,50 +193,42 @@ function Dash.track(p: any, _now: number)
 	end
 end
 
-
 -- Drawing ------------------------------------------------------------------------
 
-local function speed(mps: any, metric: boolean): string
-	if type(mps) ~= "number" or mps ~= mps then
-		return "--"
-	end
-	return tostring(math.clamp(math.round(mps * (if metric then 3.6 else 2.236936292)), 0, 999))
+local function letters(text: string): number
+	local _, n = string.gsub(text, "%S", "")
+	return n
 end
 
-local function limit_speed(mps: number, metric: boolean): number
-	if metric then
+local function speed_number(mps: number): number
+	return math.round(mps * (if METRIC then 3.6 else 2.236936292))
+end
+
+local function limit_number(mps: number): number
+	-- signs come in fives (mph) or tens (km/h)
+	if METRIC then
 		return math.round(mps * 3.6 / 10) * 10
 	end
 	return math.round(mps * 2.236936292 / 5) * 5
 end
 
-local function antenna(a: any): any
-	return if type(a) == "table" and type(a.speed) == "number" then a else nil
+local function car_words(model: string?): string
+	return string.upper(model or "Vehicle")
 end
 
-local function direction(a: any): string
-	return (if a.same then "SAME" else "OPP") .. (if a.closing then " / CLOSING" else " / AWAY")
-end
-
-local function footer(h: Hit?, now: number, metric: boolean, console: any): (string, { number })
-	if h == nil then
-		local color = if now - read_at < READ_BLINK_S then GREEN else QUIET
-		local total = if console then console.reads else reads
-		local count = if console then console.hits else hits
-		local listed = if console then string.format("  /  %d LISTED", console.listed) else ""
-		return string.format("%d READS  /  %d HITS", total, count) .. listed, color
-	end
-	local parts = { h.plate, if h.kind == "hotlist" and h.reason then string.upper(h.reason) else HITS[h.kind][2] }
+local function where_words(h: Hit): string
+	local parts = { HITS[h.kind][2] }
 	if h.where ~= nil then
-		table.insert(parts, string.upper((string.gsub(h.where, "%.$", ""))))
+		local w = string.upper((string.gsub(h.where, "%.$", "")))
+		table.insert(parts, w)
 	end
 	if h.dist ~= nil then
-		table.insert(parts, if metric then string.format("%d M", math.round(h.dist))
-			else string.format("%d FT", math.round(h.dist * 3.28084)))
+		table.insert(parts, if METRIC then string.format("%d M", math.round(h.dist)) else string.format("%d FT", math.round(h.dist * 3.28084)))
 	end
-	return table.concat(parts, "  /  "), if RED_KINDS[h.kind] then RED else AMBER
+	return table.concat(parts, "  ·  ")
 end
 
+-- Draws the units (display.luau, last in the frame). L: the look (look.luau).
 function Dash.draw(L: any, now: number)
 	if not Dash.showing(now) then
 		return
@@ -200,133 +238,169 @@ function Dash.draw(L: any, now: number)
 	if pic == nil then
 		return
 	end
-	local budget = PIECES - (if type(D.count) == "function" then D.count() else 0)
-	if budget < 1 then
-		return
+	local function room(): number
+		return PIECES - (if type(D.count) == "function" then D.count() else 0)
 	end
-	local console = radar.console
-	local powered = console == nil or console.powered ~= false
-	local metric = if console ~= nil then console.metric == true else METRIC
-	local unit = if metric then "KM/H" else "MPH"
-	local radar_up = RADAR_ON and radar.radar ~= false
-	local reader_up = console == nil or console.reader ~= false
-	local combined = radar_up and reader_up
-	local height = if combined then COMBINED_HEIGHT elseif radar_up then RADAR_HEIGHT else READER_HEIGHT
-	local brightness = if console ~= nil then console.brightness / 100 else 1
-	local meter_top = if combined then 0 else -102
-	local panel_uv = if combined then COMBINED_UV elseif radar_up then RADAR_UV else READER_UV
-	local function tint(color: { number }): { number }
-		if brightness == 1 then return color end
-		return { math.round(color[1] * brightness), math.round(color[2] * brightness),
-			math.round(color[3] * brightness), color[4] }
-	end
-	local sw, sh = L.sw(), L.sh()
-	local size = if console ~= nil and type(console.size) == "number" then math.clamp(console.size, 75, 135) / 100 else 1
-	local s = math.min(SCALE * size, sw / (WIDTH + 56), sh / (height + 48))
-	local x, y = sw - (WIDTH + 28) * s, sh - (height + 24) * s
-	D.image(pic, x, y, WIDTH * s, height * s, tint({255, 255, 255, if powered then 1 else 0.45}), panel_uv)
-	budget -= 1
-
-	local function label(value: string, dx: number, dy: number, cap: number, max_width: number, color: { number }, align: string?)
-		local _, cost = string.gsub(value, "%S", "")
-		if cost <= budget then
-			L.T(value, x + dx * s, y + dy * s, cap * s, "condensed", tint(color), align, 0, max_width * s)
-			budget -= cost
-		end
-	end
-
-	local function digits(value: string, cx: number, color: { number })
-		if #value > budget then
-			return
-		end
-		for index = 1, #value do
-			local d = tonumber(string.sub(value, index, index)) or 10
-			local dx = cx + (index - 1 - #value / 2) * 24
-			D.image(pic, x + dx * s, y + (188 + meter_top) * s, 24 * s, 40 * s, tint(color), DIGIT_UV[d])
-		end
-		budget -= #value
-	end
-
-	local blink = math.floor((L.t or now) * 4) % 2 == 0
-	label("F9 / L3 + R3", 470, 24, 11, 125, WHITE, "right")
-	if not powered then
-		label("RADAR OFF", WIDTH / 2, height / 2, 24, 260, WHITE, "center")
-		return
-	end
-
+	local s = SCALE
+	local t = L.t or now
+	local blink = math.floor(t * 4) % 2 == 0
 	local h = hit
 	if h ~= nil and now - h.at >= HOLD_S then
-		hit, h = nil, nil
+		h.held = false
+		hit = nil
+		h = nil
 	end
 	local flashing = h ~= nil and now - h.at < FLASH_S
 
-	local function camera(name: string, left: number)
-		local held_camera = if console ~= nil then console.holds[name] else nil
-		local c = held_camera or cams[name]
-		if c == nil then
-			label("SCANNING", left + 120, 99, 13, 220, QUIET, "center")
-			return
-		end
-		local kind = c.kind
-		local alert = if kind == nil then GREEN elseif RED_KINDS[kind] then RED else AMBER
-		local held = h ~= nil and h.cam == name and h.plate == c.plate
-		local plate_color = if held_camera then AMBER elseif not held then WHITE elseif flashing and not blink
-			then (if kind ~= nil and RED_KINDS[kind] then DIM_RED else DIM_AMBER)
-			else alert
-		label(c.plate, left + 120, 91, 24, 220, plate_color, "center")
-		local verdict = if held_camera then "HELD" elseif kind ~= nil then HITS[kind][1] else "CLEAR"
-		label(verdict, left + 235, 67, 9, 73, if held_camera then AMBER else alert, "right")
-		label(string.upper(c.model or "Vehicle"), left + 120, 124, 10, 224, QUIET, "center")
+	local function img(c: { number }, x: number, y: number, w: number?, h_: number?, col: any?, flip: boolean?)
+		D.image(pic, x, y, w or c[3] * s, h_ or c[4] * s, col, uv_of(c, flip))
 	end
-	if reader_up then
-		if h ~= nil and h.cam == "rear" then
-			camera("rear", 308)
-			camera("front", 52)
-		else
-			camera("front", 52)
-			camera("rear", 308)
+	local function lamp(x: number, y: number, c: any)
+		img(CELL.glow, x - 9 * s, y - 9 * s, 18 * s, 18 * s, c)
+	end
+	-- `text` (digits, "-" or blanks) in a window of `n` digits, to its right
+	local function digits(text: string, n: number, wx: number, wy: number, ww: number, wh: number, c: any)
+		local k = wh / 40
+		local cw = 24 * k * 1.05
+		local x0 = wx + (ww - n * cw) / 2
+		local pad = string.rep(" ", math.max(0, n - #text)) .. string.sub(text, -n)
+		img(CELL.halo, wx + 6 * s, wy + 4 * s, ww - 12 * s, wh - 8 * s, faded(c, 0.22))
+		for d = 1, n do
+			local ch = string.sub(pad, d, d)
+			local i = if ch == "-" then 10 else tonumber(ch)
+			if i ~= nil then
+				img(DIGIT[i], x0 + (d - 1) * cw, wy, 24 * k, 40 * k, c)
+			end
 		end
 	end
 
+	local SW, SH = L.sw(), L.sh()
+	local radar_up = RADAR_ON and radar.radar ~= false
+	if room() < (if radar_up then RADAR_MOST else 0) + 9 then
+		return -- not even the radar and the reader's case: none of it (no half a unit)
+	end
+	local rx, ry = SW - (RADAR_W + MARGIN_X) * s, SH - (RADAR_H + MARGIN_Y) * s
+	local px = SW - (READER_W + MARGIN_X) * s
+	local py = if radar_up then ry - (READER_H + GAP) * s else SH - (READER_H + MARGIN_Y) * s
+
+	-- the radar (RADAR_MOST pieces at most)
 	if radar_up then
-		local front, rear = antenna(radar.front), antenna(radar.rear)
-		local select_front = console == nil or console.front
-		local primary = if select_front then front else rear
-		local secondary = if select_front then rear else front
-		if console == nil and primary == nil then primary, secondary, select_front = rear, nil, false end
+		img(CELL.radar, rx, ry)
 		local limit = if type(radar.limit) == "number" then radar.limit else nil
-		local manually_locked = if console ~= nil then console.manualLock else nil
-		local locked = radar.lock == true or manually_locked ~= nil
-		local over = primary ~= nil and limit ~= nil and primary.speed > limit + OVER_MPS
-		digits(speed(if primary ~= nil then primary.speed else nil, metric), 130, if over and not locked and not blink then DIM_RED else RED)
-		digits(speed(if manually_locked ~= nil then manually_locked elseif primary ~= nil then primary.fast else nil, metric), 300, AMBER)
-		digits(speed(radar.patrol, metric), 470, GREEN)
-		local unit_text = if limit == nil then unit else string.format("LIMIT %d %s", limit_speed(limit, metric), unit)
-		label(unit_text, 470, 236 + meter_top, 11, 155, QUIET, "center")
-		if secondary ~= nil then
-			label((if select_front then "REAR " else "FRONT ") .. speed(secondary.speed, metric), 130, 236 + meter_top, 11, 155, RED, "center")
+		for row, a in { radar.front, radar.rear } do
+			local oy = (if row == 1 then 0 else 70) * s
+			lamp(rx + 24.5 * s, ry + oy + 60.5 * s, LED_AMBER) -- transmitting
+			if type(a) == "table" and type(a.speed) == "number" then
+				lamp(rx + 24.5 * s, ry + oy + (if a.same then 34.5 else 47.5) * s, LED_AMBER)
+				local over = limit ~= nil and a.speed > limit + OVER_MPS
+				digits(tostring(speed_number(a.speed)), 3, rx + 72 * s, ry + oy + 18 * s, 96 * s, 48 * s,
+					if over and not blink and radar.lock ~= true then faded(RED, 0.35) else RED)
+				if a.closing then
+					img(CELL.arrow, rx + 174 * s, ry + oy + 46 * s, 12 * s, 9 * s, RED, true)
+				else
+					img(CELL.arrow, rx + 174 * s, ry + oy + 26 * s, 12 * s, 9 * s, RED)
+				end
+				if type(a.fast) == "number" then
+					digits(tostring(speed_number(a.fast)), 3, rx + 194 * s, ry + oy + 18 * s, 96 * s, 48 * s, AMBER)
+					lamp(rx + 302.5 * s, ry + oy + 30.5 * s, LED_AMBER)
+				end
+			end
+			if radar.lock == true then
+				lamp(rx + 302.5 * s, ry + oy + 50.5 * s, LED_RED)
+			end
 		end
-		if locked then
-			label(if manually_locked ~= nil then "LOCKED SPEED" else "STOP LOCK", 300, 236 + meter_top, 11, 155, AMBER, "center")
-		elseif secondary ~= nil then
-			label((if select_front then "REAR FAST " else "FRONT FAST ") .. speed(secondary.fast, metric), 300, 236 + meter_top, 11, 155, AMBER, "center")
+		if type(radar.patrol) == "number" then
+			digits(tostring(speed_number(radar.patrol)), 3, rx + 372 * s, ry + 18 * s, 96 * s, 48 * s, GREEN)
 		end
-		local active = if select_front then "FRONT" else "REAR"
-		if primary ~= nil then
-			active ..= "  /  " .. direction(primary)
-		elseif console ~= nil then
-			active ..= if console.same then "  /  SAME" else "  /  OPP"
+		digits(if limit ~= nil then tostring(limit_number(limit)) else "--", 2, rx + 372 * s, ry + 88 * s, 66 * s, 36 * s, AMBER)
+		lamp(rx + 484.5 * s, ry + 34.5 * s, LED_GREEN)
+		if flashing then
+			lamp(rx + 484.5 * s, ry + 100.5 * s, if blink then LED_RED else faded(LED_RED, 0.3))
 		end
-		label(active, 60, 264 + meter_top, 10, 240, QUIET)
-		local signal = if primary ~= nil then primary.signal or 5 else 0
-		label(string.format("SIGNAL %d/5", signal), 540, 264 + meter_top, 10, 110, QUIET, "right")
-		if console ~= nil and not console.audio then label("MUTED", 300, 264 + meter_top, 10, 90, QUIET, "center") end
 	end
 
-	local status, status_color = footer(if reader_up then h else nil, now, metric, console)
-	if not reader_up then status = "PLATE READER OFF" end
-	if console ~= nil and console.source ~= "Game" then status = string.upper(console.source) .. "  /  " .. status end
-	label(status, WIDTH / 2, height - (if radar_up then 24 else 17), 10, 480, status_color, "center")
+	-- the plate reader: what fits of it in the room left. Short of pieces, the
+	-- hit's camera goes first (its plate, what it is), then the other plate,
+	-- the bottom line, the cars' names; each drawn whole or not at all.
+	local used = 4 + (if h ~= nil then 5 else 0) -- the reader, its lamps, a held camera's frame
+	local budget = room() - used
+	local function take(n: number): boolean
+		if budget >= n then
+			budget -= n
+			return true
+		end
+		return false
+	end
+	local shown: { any } = {}
+	for side, name in { "front", "rear" } do
+		local c = cams[name]
+		if c ~= nil then
+			local e = { side = side, c = c, status = if c.kind ~= nil then HITS[c.kind][1] else "CLEAR",
+				held = h ~= nil and h.cam == name and h.plate == c.plate, plate_on = false, status_on = false, car_on = false }
+			if e.held then
+				table.insert(shown, 1, e)
+			else
+				table.insert(shown, e)
+			end
+		end
+	end
+	for _, e in shown do
+		e.plate_on = take(1 + letters(e.c.plate))
+		e.status_on = e.plate_on and take(letters(e.status))
+		if e.plate_on and not e.status_on and e.c.kind ~= nil then
+			e.status = HITS[e.c.kind][3]
+			e.status_on = take(letters(e.status))
+		end
+		if not e.status_on then
+			break -- the hit's camera first: nothing of the other while it's short
+		end
+	end
+	local bottom = if h ~= nil then where_words(h)
+		else string.format("%d READS  ·  %d HITS  ·  4 HOTLISTS LOADED", reads, hits)
+	local bottom_on = take(letters(bottom))
+	for _, e in shown do
+		e.car_on = e.status_on and take(letters(car_words(e.c.model)))
+	end
+
+	img(CELL.reader, px, py)
+	lamp(px + 322.5 * s, py + 13.5 * s, LED_GREEN)
+	if now - read_at < READ_BLINK_S then
+		lamp(px + 366.5 * s, py + 13.5 * s, LED_GREEN)
+	end
+	if h ~= nil then
+		lamp(px + 414.5 * s, py + 13.5 * s, if flashing and not blink then faded(LED_RED, 0.3) else LED_RED)
+	end
+	for _, e in shown do
+		local c = e.c
+		local wx, wy = px + (if e.side == 1 then 18 else 234) * s, py + 32 * s
+		if e.held and h ~= nil then
+			local on = not flashing or blink
+			local col = if RED_KINDS[h.kind] then RED else AMBER
+			D.rect(wx, wy, 208 * s, 118 * s, faded(col, if on then 0.2 else 0.08))
+			local edge = if on then col else faded(col, 0.45)
+			D.rect(wx, wy, 208 * s, 2 * s, edge)
+			D.rect(wx, wy + 116 * s, 208 * s, 2 * s, edge)
+			D.rect(wx, wy, 2 * s, 118 * s, edge)
+			D.rect(wx + 206 * s, wy, 2 * s, 118 * s, edge)
+		end
+		if e.plate_on then
+			local pw, ph = 135 * s, 68.4 * s
+			local plx, ply = wx + (208 * s - pw) / 2, wy + 17 * s
+			img(CELL.plate, plx, ply, pw, ph)
+			L.T(c.plate, plx + pw / 2, ply + 20.7 * s, 20.7 * s, "condensed", PLATE_INK, "center", 0, pw - 4 * s)
+		end
+		if e.car_on then
+			L.T(car_words(c.model), wx + 104 * s, wy + 92 * s, 8 * s, "condensed", WORDS, "center", 1.2, 190 * s)
+		end
+		if e.status_on then
+			local sc = if c.kind == nil then GREEN elseif RED_KINDS[c.kind] then RED else AMBER
+			L.T(e.status, wx + 9 * s, wy + 106 * s, 7.5 * s, "condensed", sc, nil, 1.6, 190 * s)
+		end
+	end
+	if bottom_on then
+		L.T(bottom, px + 20 * s, py + 172 * s, 7.5 * s, "condensed", if h ~= nil then (if RED_KINDS[h.kind] then RED else AMBER) else QUIET,
+			nil, 1.6, 420 * s)
+	end
 end
 
 return Dash

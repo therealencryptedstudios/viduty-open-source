@@ -70,14 +70,15 @@ function BankObjects.find(call, valid, position, point, kind)
 	return best, best_model
 end
 
-function BankObjects.nearby_doors(call, valid, point, radius, visit)
+-- limit: how many entities near the point are looked at (32; a store full of props needs more).
+function BankObjects.nearby_doors(call, valid, point, radius, visit, limit)
 	local ok, set = call("ITEMSETS::CREATE_ITEMSET", "b->i32", true)
 	if not ok or type(set) ~= "number" or set < 0 then return end
 	local queried = call("ENTITY::_GET_ENTITIES_NEAR_POINT", "v3,f32,i32,i32->i32",
 		point[1], point[2], point[3], radius, set, 3)
 	if queried then
 		local sized, size = call("ITEMSETS::GET_ITEMSET_SIZE", "i32->i32", set)
-		for index = 0, math.min(if sized and type(size) == "number" then size else 0, 32) - 1 do
+		for index = 0, math.min(if sized and type(size) == "number" then size else 0, limit or 32) - 1 do
 			local got, item = call("ITEMSETS::GET_INDEXED_ITEM_IN_ITEMSET", "i32,i32->i32", index, set)
 			if not got then continue end
 			local resolved, entity = call("MISC::_GET_OBJECT_FROM_INDEXED_ITEM", "i32->h", item)
@@ -203,10 +204,12 @@ function BankObjects.open_entry(call, entrance, inside, clearance)
 				call("OBJECT::_REQUEST_SET_DOOR_FLAGS", "u64,b,i32,i32,i32->", entry.door, true, 0, 1, 0)
 			end
 			if not locked or call("OBJECT::_SET_DOOR_LOCK_STATE", "u64,i32->", entry.door, 0) then
-				if not call("OBJECT::_SET_DOOR_RATIO_AWAY_FROM_POSITION", "u64,f32,b,v3,u8->",
-					entry.door, 1.0, true, inside[1], inside[2], inside[3], 2) then
-					call("OBJECT::_SET_DOOR_OPEN_RATIO", "u64,f32,b,i32->", entry.door, 1.0, true, 2)
-				end
+				-- (2026-12-19: was _SET_DOOR_RATIO_AWAY_FROM_POSITION first, signature "u64,f32,b,v3,u8->":
+				-- VISE refused it every time (u8 is no signature type), so this open-ratio call,
+				-- the one that ran live, always did the work. The away-from-position native
+				-- (rva 0x03CD6EB0, "u64,f32,b,v3,i32->" by its 6 cells) has never run: trace its
+				-- handler before using it.)
+				call("OBJECT::_SET_DOOR_OPEN_RATIO", "u64,f32,b,i32->", entry.door, 1.0, true, 2)
 			end
 		end
 	end

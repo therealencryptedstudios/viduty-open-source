@@ -59,6 +59,8 @@ return function(vise: any)
 local Hud = require("viduty/hud")
 local Radio = require("viduty/radio")
 local Util = require("viduty/util")
+local Prof = require("viduty/prof")
+local Pace = require("viduty/pace")
 local Kit = require("viduty/kit")
 local Patrol = require("viduty/patrol")
 local Roadside = require("viduty/roadside")
@@ -358,6 +360,8 @@ local patrol = Patrol.new({ call = call, log = log, status = status_text, vise =
 type Stop = {
 	car: string,
 	driver: string,
+	armed: boolean?, -- a runner with a gun (pursuit_brain: shoots back)
+	shooters: { string }?, -- armed passengers (a robbery's crew in the getaway)
 	state: string, -- pulling, settling (a poll before the halt), following, stopping (after a confirm), stopped, running, giving_up, out
 	polls: number,
 	left: number?, -- out: polls since they left the seat
@@ -419,7 +423,8 @@ type Leaving = { car: string, driver: string, plate: string, polls: number, x: n
 local on_duty = false
 local stop: Stop? = nil
 local plate_known: any = nil -- police.plate_known, answered during police.plate_ask
-local suspect_cars: { [string]: { person: string, stolen: boolean?, run: any, charge: string?, licence: string? } } = {} -- police.suspect_car
+local suspect_cars: { [string]: { person: string, stolen: boolean?, run: any, charge: string?, licence: string?, armed: boolean?,
+	shooters: { string }? } } = {} -- police.suspect_car
 -- High-risk stops (lib/viduty/highrisk.luau): made once run() exists. The
 -- plate run, for a stolen car's high-risk stop: plate() once it exists.
 local hr: any = nil
@@ -881,7 +886,32 @@ end
 local resume_chase: (Stop) -> boolean = function(_s: Stop): boolean
 	return false
 end
+-- Backup units where they are (backup.luau's police.unit, every poll): the pursuit brain
+-- turns away from one ahead.
+local unit_spots: { [string]: { x: number, y: number, at: number } } = {}
+on_local("police.unit", function(p: any)
+	if type(p) ~= "table" or type(p.name) ~= "string" then
+		return
+	end
+	if p.status == "gone" or type(p.x) ~= "number" or type(p.y) ~= "number" then
+		unit_spots[p.name] = nil
+	else
+		unit_spots[p.name] = { x = p.x, y = p.y, at = polls_now }
+	end
+end)
+
 local pursuit = Pursuit.new({
+	units = function(): { any }
+		local list = {}
+		for name, u in unit_spots do
+			if polls_now - u.at <= 6 then
+				table.insert(list, u)
+			else
+				unit_spots[name] = nil
+			end
+		end
+		return list
+	end,
 	call = call,
 	log = log,
 	status = status_text,
@@ -973,6 +1003,10 @@ local function stopped(s: Stop, again: boolean?, gave_up: boolean?)
 end
 
 local function flee_task(s: Stop, me: string)
+	-- The brain drives to its escape point instead (pursuit.luau), when it's on.
+	if pursuit.drive_task(s, me) then
+		return
+	end
 	step("flee task")
 	call("TASK::TASK_FLEE_PED", "h,h,i32,u64->", s.driver, me, 0, 0)
 	step("flee task given")
@@ -1011,8 +1045,8 @@ local function run(s: Stop, bolted: boolean, note: string?, again: boolean?)
 	s.boosted = true
 	local me = player_ped()
 	if me ~= nil then
+		pursuit.start(s, me, again) -- (first: the brain's driver, if it's on, before the drive task)
 		flee_task(s, me)
-		pursuit.start(s, me, again)
 	end
 	if not again then
 		charge(s.driver, "evading police")
@@ -1637,6 +1671,11 @@ local function begin(car: string, driver: string, why: string, force: any, lead:
 		end
 	end
 	stop = s
+	-- Armed? A crime's car says (a robbery's crew); otherwise pursuit.luau rolls it.
+	local sc = suspect_cars[car]
+	if sc ~= nil and (sc.armed or sc.shooters ~= nil) then
+		s.armed, s.shooters = sc.armed, sc.shooters
+	end
 	roadside.began(driver, car, s.plate, stolen, run_why, why == "a DUI checkpoint")
 	local me = player_ped()
 	local d = if me ~= nil then distance(me, car) else nil
@@ -1780,7 +1819,7 @@ local function watch(me: string, s: Stop)
 			log(string.format("the runner is at rest %.1f s into the chase (%.0f m from you): backing out, try %d", s.polls * POLL_MS / 1000, d, s.tries))
 		else
 			-- The flee task ended (police_duty clears a let-go driver's tasks, or the game ended it): again.
-			local status = task_status(s.driver, FLEE_TASK)
+			local status = if pursuit.owns(s) then "1" else task_status(s.driver, FLEE_TASK)
 			if status ~= "0" and status ~= "1" then
 				flee_task(s, me)
 				log(string.format("the runner's flee task had ended (status %s) %.1f s into the chase: given again", status, s.polls * POLL_MS / 1000))
@@ -1798,7 +1837,8 @@ local function watch(me: string, s: Stop)
 			local my_v = speed(me)
 			log(string.format("chase: %d m from you, them %.1f m/s (peak %.1f, top %s), you %.1f m/s, blocked %d of %d, tries %d, flee task %s%s%s",
 				math.floor(d), v, s.peak, if s.top ~= nil then string.format("%.0f", s.top) else "?", my_v, s.rammed, RAM_POLLS, s.tries,
-				task_status(s.driver, FLEE_TASK), if backing then ", backing out" else "", pursuit.log_line(s, d, v, my_v)))
+				if pursuit.owns(s) then "off (" .. pursuit.mode(s) .. ")" else task_status(s.driver, FLEE_TASK), if backing then ", backing out" else "",
+				pursuit.log_line(s, d, v, my_v)))
 		end
 		return
 	end
@@ -2178,8 +2218,7 @@ for _, event in { "police.duty", "police.let_go", "police.released", "police.arr
 	end)
 end
 -- From the radio (backup.luau), handled at the next poll: a roadblock's outcome
--- (roadblock.luau) and the DUI checkpoint row (checkpoint.luau). Local listeners: the mod
--- holds 62 of VISE's 64 event subscriptions.
+-- (roadblock.luau) and the DUI checkpoint row (checkpoint.luau). Both requests come from inside viDuty.
 for _, event in { "police.roadblock", "police.checkpoint" } do
 	on_local(event, function(p: any)
 		table.insert(pending, { event = event, p = p })
@@ -2227,7 +2266,28 @@ on_local("police.suspect_car", function(p: any)
 			run = if p.run == true or p.run == "wanted" or p.run == "suspended" then p.run
 				elseif p.run == false then false else nil, -- (false: they won't run; nil: the stop's own roll)
 			charge = if type(p.charge) == "string" then p.charge else nil,
-			licence = if p.licence == "suspended" or p.licence == "expired" then p.licence else nil }
+			licence = if p.licence == "suspended" or p.licence == "expired" then p.licence else nil,
+			armed = p.armed == true, shooters = nil :: { string }? }
+		if type(p.shooters) == "table" then
+			local list = {}
+			for _, h in p.shooters do
+				if type(h) == "string" then
+					table.insert(list, from_hex(h))
+				end
+			end
+			suspect_cars[car].shooters = list
+		end
+		-- chase = true: the car is fleeing right now (a robbery's getaway speeding off in
+		-- front of you): a pursuit at once, no lights needed. Not while another stop is on.
+		if p.chase == true and stop == nil then
+			local driver = from_hex(p.person)
+			if vise.native.handle_valid(car) and vise.native.handle_valid(driver) then
+				begin(car, driver, "a getaway car fleeing a crime", { stolen = suspect_cars[car].stolen == true, run = "evading" }, nil)
+				if stop ~= nil and stop.driver == driver and suspect_cars[car].charge ~= nil then
+					charge(driver, suspect_cars[car].charge :: string)
+				end
+			end
+		end
 	else
 		suspect_cars[car] = nil
 	end
@@ -2440,7 +2500,7 @@ end)
 -- The key, every frame on duty (a press waits for the next poll). D-pad down taps come
 -- from backup.luau as police.traffic_press, sent only while we want one.
 vise.on_tick(function(dt)
-	radio.tick()
+	Prof.call("traffic radio", radio.tick)
 	if stop ~= nil then
 		pursuit.launch_tick(stop)
 	end
@@ -2466,6 +2526,11 @@ vise.on_tick(function()
 			vise.events.emit("police.ask_stopped", {}) -- police_duty answers with police.duty
 			log("loaded")
 		end
+		-- At its turn: the heavier jobs take a frame each (pace.luau).
+		while not Pace.turn("traffic") do
+			vise.wait(0)
+		end
+		local pass_t0 = Prof.begin()
 		polls_now += 1
 		if polls_now % RELEASED_POLLS == 0 then
 			for car, until_poll in released do
@@ -2477,15 +2542,18 @@ vise.on_tick(function()
 		while #pending > 0 do
 			handle(table.remove(pending, 1))
 		end
+		local t_piece = Prof.now()
 		leaving_tick()
 		roadside.poll()
 		hud.notice_tick(POLL_MS)
-		kit.poll()
-		patrol.poll()
+		Prof.span("traffic leaving, roadside", t_piece)
+		Prof.call("traffic kit poll", kit.poll)
+		Prof.call("traffic patrol poll", patrol.poll)
 		local me = if on_duty then player_ped() else nil
+		Prof.state.stop = stop ~= nil
 		if me ~= nil then
-			kit.tick(me)
-			patrol.tick(me)
+			Prof.call("traffic kit", kit.tick, me)
+			Prof.call("traffic patrol", patrol.tick, me)
 			local s = stop
 			local ended_by = press.end_stop
 			press.end_stop = nil
@@ -2498,7 +2566,7 @@ vise.on_tick(function()
 				watch(me, s)
 				press.confirm = nil -- a press during a stop is that stop's, used or not
 			end
-			pursuit.poll(me, stop ~= nil)
+			Prof.call("traffic pursuit", pursuit.poll, me, stop ~= nil)
 			if checkpoint.active() then
 				-- You walked up to the car held at the checkpoint: an ordinary stop, already stopped.
 				local cp_car, cp_driver = checkpoint.poll(me, stop ~= nil)
@@ -2516,7 +2584,9 @@ vise.on_tick(function()
 					local pressed = press.confirm
 					press.confirm = nil
 					if on then
+						local t_ahead = Prof.now()
 						local pick, driver, seen = car_ahead(me, car, target)
+						Prof.span("traffic car ahead", t_ahead)
 						if pressed ~= nil then
 							mark(nil)
 							if pick ~= nil and driver ~= nil then
@@ -2563,6 +2633,8 @@ vise.on_tick(function()
 			mark(nil)
 		end
 		tell_wants()
+		Prof.finish("traffic poll", pass_t0)
+		Pace.done()
 		vise.wait(POLL_MS)
 	end
 end)

@@ -165,6 +165,9 @@ you're busy with a stop, a prisoner or a chase.
   then warn, ticket, arrest or let them go.
 - **Code 4:** close the call on the radio and get a short summary of how it
   went. A suspect who got away goes out as a lookout to all units.
+- **Store robberies:** at the 24/7 in Key Lento and other stores across the
+  map where the call has been tested in the game. The setting
+  `robbery_more_stores = false` keeps them to Key Lento.
 
 ### Police scenarios
 
@@ -389,7 +392,6 @@ keyboard and mouse.
 | Open the Dispatch panel (the radio) | Double-tap **D-pad down**, or press **F5**. Then **D-pad up / down** to move, **right** to choose, **left** to go back |
 | Accept or decline a call Dispatch offers | Tap **D-pad down** to accept, or double-tap it and choose **Decline call**. On a keyboard, tap **F11** to accept, hold it to decline |
 | Open the police computer | **F7** by or in your patrol car |
-| Open the radar menu (power, antenna, direction, speed lock, plate history, hotlist, setup) | **F9**, or **L3 + R3** together, in your police car while stopped or slow |
 
 ## How it's built
 

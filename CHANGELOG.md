@@ -15,6 +15,8 @@ entries below mention "a VISE newer than v0.3.2": v0.4.0 is that version.
 
 ## Unreleased
 
+This is the latest version of viDuty.
+
 - **Police Profile.** On duty, the game's Criminal Profile becomes your Police
   Profile: nine levels from Exemplary down to Rotten, each with its own face,
   and people treat you differently at each. Good police work raises it:
@@ -26,14 +28,6 @@ entries below mention "a VISE newer than v0.3.2": v0.4.0 is that version.
   then they stay the game's.
 - **Partner officer.** Request a partner in Dispatch under More. They ride
   with you, assist on stops, follow runners on foot and check in on the radio.
-- **New radar and plate reader** (by EncryptedStudios). A new look for the
-  dash radar and plate reader, and a radar menu: press **F9**, or **L3 + R3**
-  together, in your police car while stopped or slow. Turn it on and off,
-  pick the front or rear antenna, lock a speed, hold a camera's plate, look
-  back through your reads, keep your own hotlist of plates, and set units,
-  brightness, size and sound. The radar shows cars coming the other way;
-  switch **Direction** to **Same** for cars going your way. Practice modes
-  (Manual and Demo) feed the dash made-up readings.
 
 ## 2026-12-12: open source again
 
@@ -78,8 +72,6 @@ entries below mention "a VISE newer than v0.3.2": v0.4.0 is that version.
   jumpy, mouthy or easy), so they stop all saying the same thing. A voice uses
   its style's lines as the recordings land; until then the plain line plays.
 
-**Encrypted added**
-
 - **Duty equipment.** Choose a patrol vehicle, police uniform, or gear from Dispatch → More.
 
 - **Fire response.** Request an engine from Specialist units. Its crew checks for fires around the request location and reports the result after suppression.
@@ -104,8 +96,6 @@ entries below mention "a VISE newer than v0.3.2": v0.4.0 is that version.
 
 
 ### Changed
-
-**Encrypted changed**
 
 - **Classic Dispatch.** Keep the displayed highlight and the selected row in sync when moving past disabled entries.
 

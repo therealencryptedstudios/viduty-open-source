@@ -3,6 +3,36 @@
 -- safely), and sets of handles are kept in a script's storage the same way.
 local Util = {}
 
+-- Is the car's siren SOUND on? Asking the game (VEHICLE::IS_VEHICLE_SIREN_AUDIO_ON)
+-- stalls its next frame by ~30 ms (2026-12-17: 72 of 74 frames that asked ended long,
+-- the yellow lines on the fps graph). So: never asked while the lights are off (no
+-- sound without them), and at most once every SIREN_ASK_MS a car; the answer is kept.
+local SIREN_ASK_MS = 3000
+local siren_heard: { [string]: { at: number, on: boolean } } = {}
+local siren_kept = 0
+function Util.siren_heard(call, car: string, lit: boolean): boolean
+	if not lit then
+		siren_heard[car] = nil
+		return false
+	end
+	local now = if vise ~= nil and vise.perf ~= nil and vise.perf.now_ms ~= nil then vise.perf.now_ms() else 0
+	local kept = siren_heard[car]
+	if kept ~= nil and now - kept.at < SIREN_ASK_MS then
+		return kept.on
+	end
+	local ok, on = call("VEHICLE::IS_VEHICLE_SIREN_AUDIO_ON", "h->b", car)
+	local heard = ok ~= false and on == true
+	if kept == nil then
+		siren_kept += 1
+		if siren_kept > 64 then -- old cars: start over now and then
+			table.clear(siren_heard)
+			siren_kept = 1
+		end
+	end
+	siren_heard[car] = { at = now, on = heard }
+	return heard
+end
+
 function Util.can_speak(call, ped)
 	local checked, dead = call("ENTITY::IS_ENTITY_DEAD", "h->b", ped)
 	if not checked or dead ~= false then return false end
@@ -144,14 +174,31 @@ end
 -- the next one goes ahead. `told(n, err)` hears of the nth failed run (the
 -- first three, then every 100th) on the run after it, with fresh steps.
 -- False when there's no timer to run on.
-function Util.every(timer: any, ms: number, fn: () -> (), told: ((number, string) -> ())?): boolean
+-- `name` (optional): what viduty.luau's cost lines call these runs, when the timer
+-- can name them (a part's timer: "<part> <name>" instead of "<part> after").
+-- `ms` may be a function, asked before each wait (2026-12-19: a loop that ticks every
+-- frame only while there is something to watch, slower while there is nothing).
+function Util.every(timer: any, ms: number | () -> number, fn: () -> (), told: ((number, string) -> ())?, name: string?): boolean
 	if timer == nil or timer.after == nil then
 		return false
 	end
+	if name ~= nil and type(timer.named) == "function" then
+		local ok_n, t = pcall(timer.named, name)
+		if ok_n and type(t) == "table" and t.after ~= nil then
+			timer = t
+		end
+	end
 	local failed: any = nil
 	local fails = 0
+	local function wait_ms(): number
+		if type(ms) == "function" then
+			local ok, v = pcall(ms)
+			return if ok and type(v) == "number" then v else 1
+		end
+		return ms :: number
+	end
 	local function run()
-		pcall(timer.after, ms, run)
+		pcall(timer.after, wait_ms(), run)
 		if failed ~= nil then
 			local e = failed
 			failed = nil
@@ -165,7 +212,7 @@ function Util.every(timer: any, ms: number, fn: () -> (), told: ((number, string
 			failed = err -- an assignment: no step taken, so it's kept even with the steps spent
 		end
 	end
-	return (pcall(timer.after, ms, run))
+	return (pcall(timer.after, wait_ms(), run))
 end
 
 -- A look read off one of the game's own cars (tools/car_look_probe.luau):

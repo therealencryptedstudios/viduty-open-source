@@ -69,6 +69,8 @@ local Hud = require("viduty/hud")
 local Controls = require("viduty/controls")
 local People = require("viduty/people")
 local Util = require("viduty/util")
+local Prof = require("viduty/prof")
+local Pace = require("viduty/pace")
 local Resist = require("viduty/resist")
 local ListMenu = require("viduty/listmenu")
 local Agency = require("viduty/agency")
@@ -346,6 +348,7 @@ end
 
 -- police_interact keeps the game's Rob off while you're on duty.
 local function tell_duty()
+    Prof.state.duty = on_duty -- (viduty.luau's cost lines)
     vise.events.emit("police.duty", { on = on_duty, ped_type = ped_type })
 end
 
@@ -418,7 +421,13 @@ local resist = Resist.new({ call = call, log = log, status = status_text, positi
     people = people, vise = vise, odds = RESIST_ODDS })
 
 -- People treat you as an officer on duty (see the top).
-local presence = Presence.new({ call = call, log = log, storage = vise.storage, enabled = Settings.duty_cop_presence ~= false })
+local presence = Presence.new({
+    call = call,
+    log = log,
+    storage = vise.storage,
+    emit = vise.events.emit,
+    enabled = Settings.duty_cop_presence ~= false,
+})
 -- A suspect fights or draws: people react to that as they always do.
 -- Someone a backup officer has on the stop you left (backup.luau's police.officer_holds):
 -- kept ordered while you're away, for the officers to cuff, not let go.
@@ -992,7 +1001,7 @@ end)
 -- police_arrest's booking asks what was found on someone (answered at once).
 -- police_talk asks before it opens its list: with a hint box up, one A both
 -- closed the box and chose a row (live, 2026-12-09).
-vise.events.on("police.hint_ask", function(_p: any)
+on_local("police.hint_ask", function(_p: any)
     vise.events.emit("police.hint_state", { up = hud.showing() })
 end)
 -- police.hint_clear {by}: another part takes the whole screen (the police
@@ -1065,7 +1074,7 @@ local busy_until: { [string]: number } = {}
 local function now_ms(): number
     return if vise.stats then vise.stats().uptime_ms else os.clock() * 1000
 end
-vise.events.on("police.busy", function(p: any)
+on_local("police.busy", function(p: any)
     if type(p) == "table" and type(p.person) == "string" and type(p.ms) == "number" then
         busy_until[from_hex(p.person)] = now_ms() + p.ms
     end
@@ -1179,7 +1188,7 @@ on_local("police.verify_last_document", function()
     end
 end)
 -- They gave their real name after a fake ID (convo.luau): their record, warrants and all.
-vise.events.on("police.real_name", function(p: any)
+on_local("police.real_name", function(p: any)
     if type(p) == "table" and type(p.person) == "string" then
         local who = from_hex(p.person)
         if vise.native.handle_valid(who) then
@@ -1684,6 +1693,22 @@ local function pad_in_use(): boolean?
     return if type(f) == "function" then f() else nil
 end
 
+-- Off duty at load: a save made on duty can keep the game's wanted cap at 0
+-- (enforce() sets it each check; an off-duty load never runs go_off_duty()),
+-- so the player could never get stars again. Once per load, first check with
+-- a player: a cap of 0 off duty goes back to the saved cap or the default.
+local cap_checked = false
+local function restore_cap_off_duty()
+    cap_checked = true
+    local ok, max = call("PLAYER::GET_MAX_WANTED_LEVEL", "->i32")
+    if not ok or max ~= 0 then return end
+    local saved = vise.storage.get("saved_max_wanted")
+    local to = if type(saved) == "number" and saved > 0 then saved else DEFAULT_MAX_WANTED
+    call("PLAYER::SET_MAX_WANTED_LEVEL", "i32->", to)
+    vise.storage.remove("saved_max_wanted")
+    log(string.format("off duty with the game's wanted cap at 0 (left from a save on duty): put back to %d", to))
+end
+
 local function go_on_duty()
     -- Remember the game's own cap once, so going off duty can restore it.
     if vise.storage.get("saved_max_wanted") == nil then
@@ -1961,7 +1986,10 @@ vise.on_tick(function(dt)
         locker.open(name, on_duty)
     end
     local ped = if on_duty or locker.is_open() then player_ped() else nil
+    local t0 = Prof.now()
     locker.tick(on_duty, ped, dt)
+    Prof.span("duty locker", t0)
+    t0 = Prof.now()
     if not locker.is_open() then
         duty_pad_tick()
     end
@@ -1970,6 +1998,7 @@ vise.on_tick(function(dt)
         presence.frame(ped)
         watch_orders(ped)
     end
+    Prof.span("duty keys and orders", t0)
 end)
 
 -- The backstop four times a second, the police twice a second, and the
@@ -1977,9 +2006,18 @@ end)
 vise.on_tick(function()
     while true do
         vise.wait(CHECK_MS)
+        -- The police near you are listed every CALM_EVERY passes: at its turn, a frame of
+        -- its own (pace.luau).
+        local paced = on_duty and (checks + 1) % CALM_EVERY == 0
+        if paced then
+            while not Pace.turn("duty calm") do
+                vise.wait(0)
+            end
+        end
+        local pass_t0 = Prof.begin()
         checks += 1
         if checks % AGENCY_EVERY == 0 then
-            agency.poll()
+            Prof.call("duty agency", agency.poll)
         end
         notice_tick(CHECK_MS)
         hud.line_tick(CHECK_MS)
@@ -1989,19 +2027,34 @@ vise.on_tick(function()
         local ped = player_ped()
         protect_temperament(on_duty)
         if ped ~= nil then
-            if checks % CALM_EVERY == 0 then station_access(ped, on_duty) end
+            if not cap_checked then
+                if on_duty then
+                    -- On duty at load: go_on_duty() never ran, so the game's own cap
+                    -- was never kept for going off duty; keep it before enforce() sets 0.
+                    cap_checked = true
+                    if vise.storage.get("saved_max_wanted") == nil then
+                        local ok, max = call("PLAYER::GET_MAX_WANTED_LEVEL", "->i32")
+                        if ok and max > 0 then vise.storage.set("saved_max_wanted", max) end
+                    end
+                else
+                    restore_cap_off_duty()
+                end
+            end
+            if checks % CALM_EVERY == 0 then Prof.call("duty station access", station_access, ped, on_duty) end
             if on_duty then
                 enforce(ped)
-                presence.check(ped)
+                Prof.call("duty presence", presence.check, ped)
                 if checks % CALM_EVERY == 0 then
-                    calm_police(ped)
+                    Prof.call("duty calm police", calm_police, ped)
+                    local t_hold = Prof.now()
                     hold_orders(ped)
                     for _, person in resist.tick(ped) do
                         order_person(ped, person, "giving up", true)
                     end
+                    Prof.span("duty holds and resist", t_hold)
                 end
                 if ped_type == nil and checks % CENSUS_EVERY == 0 then
-                    census(ped)
+                    Prof.call("duty census", census, ped)
                     if ped_type ~= nil then tell_duty() end
                 end
             else
@@ -2019,6 +2072,10 @@ vise.on_tick(function()
                     release_all_ordered()
                 end
             end
+        end
+        Prof.finish("duty backstop", pass_t0)
+        if paced then
+            Pace.done()
         end
     end
 end)

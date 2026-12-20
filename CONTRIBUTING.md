@@ -43,8 +43,13 @@ into your game's `scripts` folder. VISE reloads scripts when they change.
 - One script, `scripts/viduty.luau`, loads the parts in `scripts/lib/viduty`.
   Put new work in the part it belongs to, or in a new part.
 - Keep every file under 256 KiB. VISE skips larger files.
-- VISE allows 64 event subscriptions per script and viDuty uses nearly all of
-  them. Listen with `on_local` for events the mod's own parts send.
+- Use `vise.events.on_local` for events sent by viDuty. Other scripts can
+  still hear them. Use `on_external` only when another script must be able
+  to send the event into viDuty. The existing `on` is an alias for it.
+- VISE allows 64 subscriptions per script. Each distinct external name costs
+  one slot, even if several parts listen. The UI kit uses two more. The
+  event budget check loads the parts with the kit on script PRs, checks the
+  map requests and warns when two or fewer slots remain.
 - VISE allows 8 tick handlers per script and viDuty uses all 8. A ninth
   stops the whole mod loading, so run new per-frame work from a tick that
   already exists.

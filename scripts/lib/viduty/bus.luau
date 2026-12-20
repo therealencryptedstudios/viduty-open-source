@@ -1,12 +1,9 @@
 -- viDuty: events inside the mod (require("viduty/bus"); Bus.new(vise.events,
 -- log)). The parts share one VISE script, and a script may hold at most 64
--- event subscriptions, while the parts listen about 70 times. So the parts'
--- listeners live here, and VISE's bus gets one subscription per event name
--- (the bridge), which brings in events from other scripts (the AFK driver).
--- An emit reaches the mod's listeners first, then goes out on VISE's bus for
--- other scripts; the bridge skips that name while it goes out, so nobody in
--- the mod hears it twice. Each part gets bus:part(name): { on, emit }, the
--- vise.events calls the parts make.
+-- event subscriptions. The parts listen locally. VISE gets one subscription
+-- per external name to bring in events from other scripts (the AFK driver).
+-- An emit reaches the mod's listeners first, then goes out on VISE's bus.
+-- The bridge skips that name while it goes out so nobody hears it twice.
 -- While the parts load (bus:loading(part) before each, bus:loaded() after
 -- the last), an event reaches the sender's own listeners at once and the
 -- other parts' after every part has loaded, as VISE does for a script that
@@ -14,6 +11,10 @@
 local Bus = {}
 Bus.__index = Bus
 
+local MAX_SUBSCRIPTIONS = 64
+-- VISE's active_listeners spans all scripts. Reserve both ui_kit subscriptions
+-- even if the first menu opens after the parts have loaded.
+local UI_KIT_RESERVE = 2
 local MAX_DEPTH = 8 -- as VISE's max_event_emit_depth
 local MAX_HELD = 32 -- as VISE's max_init_queued_events
 
@@ -25,11 +26,13 @@ function Bus.new(real: any, log: (string) -> ())
 	self.log = log
 	self.listeners = {} :: { [string]: { Listener } }
 	self.bridged = {} :: { [string]: boolean }
+	self.rejected = {} :: { [string]: boolean }
 	self.forwarding = {} :: { [string]: number } -- names going out on VISE's bus right now
 	self.depth = 0
 	self.loading_part = nil :: string? -- the part loading now; nil once all have
 	self.held = {} :: { { name: string, payload: any, from: string } }
 	self.held_full = false
+	self.outside = nil :: ((name: string, run: () -> ()) -> ())? -- wraps an event from outside (viduty.luau times them)
 	return self
 end
 
@@ -100,27 +103,30 @@ function Bus.emit(self: any, name: string, payload: any, from: string?): number
 	return n
 end
 
--- If VISE has no subscription left (64 a script), the name stays inside the
--- mod, with one log line, rather than the part failing to load.
+-- Keep the local listener even if VISE refuses the external subscription.
 function Bus.listen(self: any, part: string, name: string, fn: (any) -> ())
-	local list = self.listeners[name]
-	if list == nil then
-		list = {}
-		self.listeners[name] = list
+	self:listen_local(part, name, fn)
+	if self.bridged[name] then
+		return
 	end
-	table.insert(list, { fn = fn, part = part })
-	if not self.bridged[name] then
-		local ok, err = pcall(self.real.on, name, function(payload: any)
-			if (self.forwarding[name] or 0) == 0 then
+	local ok, err = pcall(self.real.on, name, function(payload: any)
+		if (self.forwarding[name] or 0) == 0 then
+			local wrap = self.outside
+			if wrap ~= nil then
+				wrap(name, function()
+					self:deliver(name, payload)
+				end)
+			else
 				self:deliver(name, payload)
 			end
-		end)
-		if ok then
-			self.bridged[name] = true
-		elseif not self.bridge_full then
-			self.bridge_full = true
-			self.log(string.format("viduty: bus: %s and later names are heard only inside the mod (%s)", name, tostring(err)))
 		end
+	end)
+	if ok then
+		self.bridged[name] = true
+		self.rejected[name] = nil
+	elseif not self.rejected[name] then
+		self.rejected[name] = true
+		self.log(string.format("viduty: bus: %s requested by %s is local only (%s)", name, part, tostring(err)))
 	end
 end
 
@@ -136,22 +142,38 @@ function Bus.listen_local(self: any, part: string, name: string, fn: (any) -> ()
 	table.insert(list, { fn = fn, part = part })
 end
 
--- How many of VISE's event subscriptions the bridge holds (64 at most a script).
-function Bus.bridges(self: any): number
+local function count_names(names: { [string]: boolean }): number
 	local n = 0
-	for _ in self.bridged do
+	for _ in names do
 		n += 1
 	end
 	return n
 end
 
+function Bus.bridges(self: any): number
+	return count_names(self.bridged)
+end
+
+function Bus.log_subscriptions(self: any)
+	local accepted = self:bridges()
+	local rejected = count_names(self.rejected)
+	local budgeted = accepted + UI_KIT_RESERVE
+	local free = math.max(0, MAX_SUBSCRIPTIONS - budgeted)
+	self.log(string.format("viduty: VISE events: %d/%d external names subscribed, %d rejected. Budget %d/%d including %d reserved for UI kit, %d free.",
+		accepted, accepted + rejected, rejected, budgeted, MAX_SUBSCRIPTIONS, UI_KIT_RESERVE, free))
+	if free <= 2 then
+		self.log("viduty: low on VISE event subscriptions. Use on_local for internal events.")
+	end
+end
+
 -- The events table one part sees as vise.events.
 function Bus.part(self: any, part: string)
+	local function on_external(name: string, fn: (any) -> ())
+		self:listen(part, name, fn)
+	end
 	return {
-		on = function(name: string, fn: (any) -> ())
-			self:listen(part, name, fn)
-		end,
-		-- on, for events only the mod's parts send (no VISE subscription; see listen_local)
+		on = on_external,
+		on_external = on_external,
 		on_local = function(name: string, fn: (any) -> ())
 			self:listen_local(part, name, fn)
 		end,

@@ -480,10 +480,9 @@ local function game_voices(who: string): ({ string }?, string)
 		end
 		return yes == true
 	end
-	local nodes: { number } = VoicePrint.nodes :: any
 	local at, asked, bits = 1, 0, ""
 	while at > 0 do
-		local line = nodes[at * 3 - 2]
+		local line = VoicePrint.line(at)
 		if line == nil or asked >= 40 then
 			return nil, "odd tree"
 		end
@@ -493,13 +492,13 @@ local function game_voices(who: string): ({ string }?, string)
 		end
 		asked += 1
 		bits ..= if yes then "1" else "0"
-		at = if yes then nodes[at * 3 - 1] else nodes[at * 3]
+		at = if yes then VoicePrint.yes(at) else VoicePrint.no(at)
 	end
-	local words = (VoicePrint.tags :: any)[-at]
+	local words = VoicePrint.tags(-at)
 	if words == nil then
 		return nil, "odd tree"
 	end
-	local all, none = (VoicePrint.has :: any)[-at], (VoicePrint.lacks :: any)[-at]
+	local all, none = VoicePrint.has(-at), VoicePrint.lacks(-at)
 	if all ~= 0 and has(all) ~= true then
 		return nil, string.format("leaf %d after %s, but a line of theirs is missing", -at, bits)
 	end
@@ -539,7 +538,7 @@ local function full_voices_for(male: boolean): { string }
 end
 
 local function apply_game_voice(who: string, tag: string): string
-	local name = (VoicePrint.names :: any)[tag]
+	local name = VoicePrint.name(tag)
 	if not SET_GAME_VOICE or name == nil or ctx == nil or ctx.call == nil then
 		return "not set in the game"
 	end
@@ -1503,6 +1502,9 @@ local function person(who: string, c: any): any
 	return P
 end
 
+-- How often a talk on foot opens with a spoken hello (yours and theirs).
+local GREET_CHANCE = 0.4
+
 -- The talk opens on someone: the first time, a greeting (yours and theirs) as
 -- an exchange; nil once you've talked. c: {driver, motorist, cuffed, scene}.
 function Convo.open(who: string, c: any): any
@@ -1512,6 +1514,19 @@ function Convo.open(who: string, c: any): any
 		return nil
 	end
 	P.greeted = true
+	-- Not every talk opens with small talk (user 2026-12-17: "there should not ALWAYS be
+	-- voicelines when i interact with people"): never with a suspect (a robber who just gave
+	-- up is not asked "Got a sec?"), and on foot only some of the time. A traffic stop keeps
+	-- its greeting (that routine was signed off live).
+	if P.role == "suspect" and not c.cuffed then
+		return nil
+	end
+	if P.kind ~= "driver" and P.kind ~= "cuffed" and math.random() >= GREET_CHANCE then
+		if P.mood == "drunk" then
+			P.signs = true
+		end
+		return nil
+	end
 	local X = exchange(P)
 	if c.scene then
 		X.me("call_contact")
@@ -1858,7 +1873,7 @@ function Convo.give_voice(who: string, tag: string): boolean
 	if P ~= nil then
 		P.voice = tag
 	end
-	local name = (VoicePrint.names :: any)[tag]
+	local name = VoicePrint.name(tag)
 	if name == nil or ctx == nil or ctx.call == nil then
 		return false
 	end

@@ -20,6 +20,7 @@
 -- +0x45 and +0x46 = 1. Lines and voices: gta6-runtime-hashes, police_speech.
 -- voices: the dispatchers (a folder of clips each); shared: the radio noises; [voice][clip]: milliseconds.
 local Lengths: any = require("viduty/radio_lines")
+local Prof = require("viduty/prof")
 -- The Dispatch calls' own lines (new calls, on scene, Code 4), made apart from the list above
 -- (tools/night/callouts/make_call_lines.py): added to it, clip by clip.
 do
@@ -211,7 +212,9 @@ function Radio.new(call: (string, string, ...any) -> (boolean, any, any, any), l
 		playing = true
 		local wait = item.ms
 		if item.clip ~= nil then
+			local t_clip = Prof.now()
 			local ok, played = pcall(vise.audio.play, DIR .. (if item.voice ~= nil then item.voice .. "/" else "") .. item.clip .. ".opus")
+			Prof.span("radio clip start", t_clip) -- (2026-12-19: is starting a clip what spikes?)
 			if not (ok and played) then
 				wait = 0
 				if not missing[item.clip] then

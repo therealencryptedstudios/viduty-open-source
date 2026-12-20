@@ -64,6 +64,8 @@
 return function(vise: any)
 local Settings = require("viduty/settings")
 local Util = require("viduty/util")
+local Prof = require("viduty/prof")
+local Pace = require("viduty/pace")
 local Units = require("viduty/units")
 local People = require("viduty/people")
 -- Model hash (16 hex digits) -> { clip name after "car_", words }: the dispatcher names a car.
@@ -623,9 +625,24 @@ local function people_ahead(s: You): ({ Cand }, string)
 			end
 		end
 	end
-	return out, string.format("%d listed: %d fit (%d of them behind a wall), %d out of reach, %d behind you, %d animals/officers/riding/dead, %d over %.0f m above or below you (%s m; you at z %.1f), %d you or taken, %d with no position",
-		#all, #out, why.hidden, why.far, why.behind, why.other, why.high, HEIGHT_M, table.concat(gaps, " "), s.z, why.busy,
-		#all - #out - why.far - why.behind - why.other - why.high - why.busy)
+	-- Only the counts that aren't 0 (2026-12-19 live: the full list ran past VISE's
+	-- 256-character cut, mid-text).
+	local parts = { string.format("%d listed, %d fit", #all, #out) }
+	local function add(n: number, words: string)
+		if n > 0 then
+			table.insert(parts, string.format("%d %s", n, words))
+		end
+	end
+	add(why.hidden, "fit but behind a wall")
+	add(why.far, "out of reach")
+	add(why.behind, "behind you")
+	add(why.other, "animals/officers/riding/dead")
+	if why.high > 0 then
+		table.insert(parts, string.format("%d over %.0f m up or down (%s m; you at z %.1f)", why.high, HEIGHT_M, table.concat(gaps, " "), s.z))
+	end
+	add(why.busy, "you or taken")
+	add(#all - #out - why.far - why.behind - why.other - why.high - why.busy, "with no position")
+	return out, table.concat(parts, ", ")
 end
 
 -- Two of them close together (lo..hi m apart), at least one on your screen.
@@ -1200,7 +1217,25 @@ local function try_crime(s: You, only: string?): boolean
 			end
 		end
 	end
-	log("no crime this time: " .. table.concat(reasons, "; "))
+	-- As few lines as hold it whole (VISE cuts a line at 256 characters), a kind's reason
+	-- never split; the same reason twice (reckless is listed twice in a car) once.
+	local function say(text: string)
+		log("no crime this time: " .. (if #text > 210 then string.sub(text, 1, 207) .. "..." else text))
+	end
+	local line, seen = "", {}
+	for _, r in reasons do
+		if not seen[r] then
+			seen[r] = true
+			if line ~= "" and #line + 2 + #r > 210 then
+				say(line)
+				line = ""
+			end
+			line = if line == "" then r else line .. "; " .. r
+		end
+	end
+	if line ~= "" then
+		say(line)
+	end
 	return false
 end
 
@@ -2211,7 +2246,11 @@ end
 
 -- What a poll costs, in the log once a minute (VISE's clock counts whole ms).
 local cost_ms, cost_polls, cost_max, cost_from = 0, 0, 0, nil :: number?
+-- (2026-12-19: VISE's fine clock when viduty.luau set it up; vise.stats made a table a read)
 local function clock(): number?
+	if Prof.on() then
+		return Prof.now()
+	end
 	local ok, st = pcall(function()
 		return vise.stats()
 	end)
@@ -2219,6 +2258,29 @@ local function clock(): number?
 		return st.uptime_ms
 	end
 	return nil
+end
+
+-- Lag hunt (2026-12-16): a poll of SLOW_POLL_MS or more is logged with what took the time.
+-- Each lap is also a piece of viduty.luau's cost lines ("world <lap>").
+local LAG: any = { laps = {}, t = nil, said = -100000, SLOW_POLL_MS = 25, keys = {} }
+function LAG.lap(name: string)
+	if LAG.t == nil then
+		return
+	end
+	local t = clock()
+	if t ~= nil then
+		local dt = t - LAG.t
+		if dt >= 0.5 then
+			table.insert(LAG.laps, { name, dt })
+		end
+		local key = LAG.keys[name]
+		if key == nil then
+			key = "world " .. name
+			LAG.keys[name] = key
+		end
+		Prof.piece(key, dt)
+		LAG.t = t
+	end
 end
 
 local released_old = false
@@ -2302,6 +2364,7 @@ local function poll_body()
 			save_people()
 		end
 	end
+	LAG.lap("crime scenes")
 	-- A new crime: none going, its time has come, and you're not too busy.
 	local want = afk_kind
 	local made_coming = false -- our own reckless car on its way counts as a crime under way
@@ -2318,11 +2381,13 @@ local function poll_body()
 		end
 		afk_kind = nil
 	end
+	LAG.lap("looking for a new crime")
 	-- Other units, half as often as the poll (units.luau counts half-second polls).
 	if polls % 2 == 0 then
 		units.poll(s.me)
 		units_poll(s)
 	end
+	LAG.lap("patrol units")
 	if s.in_car and s.v > 4 and polls % 8 == 0 then
 		table.insert(trail, { x = s.x, y = s.y })
 		if #trail > 60 then
@@ -2338,6 +2403,7 @@ local function poll_body()
 	if unit_search ~= nil then
 		unit_search_step(s)
 	end
+	LAG.lap("sending units")
 	-- The radio: what you drove past comes back as a call to all units; the rest is chatter.
 	chatter_held()
 	local tie = pending_tie
@@ -2359,16 +2425,30 @@ end
 
 local function poll()
 	local t0 = if on_duty then clock() else nil
+	table.clear(LAG.laps)
+	LAG.t = t0
 	poll_body()
+	LAG.lap("the rest (radio chatter)")
+	LAG.t = nil
 	local t1 = if t0 ~= nil then clock() else nil
 	if t0 ~= nil and t1 ~= nil then
 		local spent = t1 - t0
+		if spent >= LAG.SLOW_POLL_MS and t1 - LAG.said >= 1000 then
+			LAG.said = t1
+			table.sort(LAG.laps, function(a, b) return a[2] > b[2] end)
+			local parts: { string } = {}
+			for _, l in LAG.laps do
+				table.insert(parts, string.format("%s %.0f ms", l[1], l[2]))
+			end
+			local steps = if polls % 2 == 0 and type(units.slow_steps) == "table" and #units.slow_steps > 0 then "; unit steps: " .. table.concat(units.slow_steps, ", ") else ""
+			log(string.format("slow poll: %.0f ms (%d crime(s), %d unit(s)): %s%s", spent, #scenes, #ambient, table.concat(parts, ", "), steps))
+		end
 		cost_ms += spent
 		cost_polls += 1
 		cost_max = math.max(cost_max, spent)
 		cost_from = cost_from or t0
 		if t1 - (cost_from :: number) >= 60000 then
-			log(string.format("tick cost: %d polls in %.0f s, %.3f ms a poll, slowest %d ms; %d crime(s), %d unit(s)%s",
+			log(string.format("tick cost: %d polls in %.0f s, %.3f ms a poll, slowest %.0f ms; %d crime(s), %d unit(s)%s",
 				cost_polls, (t1 - (cost_from :: number)) / 1000, cost_ms / cost_polls, cost_max, #scenes, #ambient,
 				if busy() then "; you're busy" else ""))
 			cost_ms, cost_polls, cost_max, cost_from = 0, 0, 0, t1
@@ -2538,11 +2618,15 @@ if type(vise.timer) ~= "table" then
 	log("no timers in this VISE: the world stays still")
 	return
 end
-vise.timer.every(POLL_MS, function()
+local function poll_safe()
 	local ok, err = pcall(poll)
 	if not ok then
 		log("poll failed: " .. tostring(err))
 	end
+end
+-- At its turn: the heavier jobs take a frame each (pace.luau); the timer keeps the beat.
+vise.timer.every(POLL_MS, function()
+	Pace.run(vise.timer, "world", poll_safe)
 end)
 vise.events.emit("police.ask_stopped", {}) -- police_duty answers with police.duty (and ped_type)
 log(string.format("loaded (%s)", if ON then "on" else "off in settings"))

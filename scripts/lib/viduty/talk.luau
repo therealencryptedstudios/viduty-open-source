@@ -853,7 +853,7 @@ vise.events.on("police.unhold", function(p: any)
 end)
 local hint_up = false -- police_duty's answer: a hint box is up
 local held_logged = false
-vise.events.on("police.hint_state", function(p: any)
+on_local("police.hint_state", function(p: any)
     hint_up = type(p) == "table" and p.up == true
 end)
 -- police.computer_state {open}: the police computer (in-mod: no VISE subscription)
@@ -862,9 +862,19 @@ local on_computer = vise.events.on_local or vise.events.on
 on_computer("police.computer_state", function(p: any)
     computer_up = type(p) == "table" and p.open == true
 end)
-vise.events.on("police.hint_closed", function(_p: any)
+on_local("police.hint_closed", function(_p: any)
     if reopen_in == -2 and person ~= nil then
         reopen_in = REOPEN_WAIT
+    end
+end)
+
+-- police.talk_away {why}: the radio (F5) wants the screen: the list closes as with B
+-- and stays shut until Interact. Not while they're saying something (it comes after).
+on_local("police.talk_away", function(p: any)
+    if is_open and speaking == nil then
+        close(if type(p) == "table" and type(p.why) == "string" then p.why else "another screen")
+        fines = false
+        reopen_in = -1
     end
 end)
 

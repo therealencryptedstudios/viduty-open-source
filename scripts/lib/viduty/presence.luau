@@ -39,6 +39,7 @@ export type Deps = {
 	call: (name: string, sig: string, ...any) -> (boolean, any),
 	log: (message: string) -> (),
 	storage: { get: (key: string) -> any, set: (key: string, value: any) -> () },
+	emit: (string, any) -> number,
 	enabled: boolean?,
 }
 
@@ -98,7 +99,7 @@ function Presence.new(deps: Deps)
 			if ok and shooting == true then
 				if hot == 0 then
 					stats.shots += 1
-					vise.events.emit("police.you_fired", {}) -- (backup.luau: the officers look for anyone you hit)
+					deps.emit("police.you_fired", {})
 				end
 				hot = math.max(hot, Presence.HOT_SHOT_CHECKS)
 				set_quiet(false, "you fired")

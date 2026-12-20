@@ -62,8 +62,35 @@ local BASE_WOMEN_AB = { "0x2B13D818F3E5E50D", "0x104FC936332E200B", "0xED75019EC
 local STANIER = "0xBF0A70C52349C98F" -- stanierg2, Vapid Stanier G2
 local LOWLINE = "0xE72C86983FEF4C16" -- lowline, Vapid Lowline
 local MONTAGNE = "0xAB8A9425D879B1C4" -- montagne, an SUV
+local BUFFALO = "0x006FB8715D528CAE" -- buffalo6, Bravado Buffalo
+local BISON = "0x090032E09079F6FE" -- bison1800, Bravado Bison 1800, a pickup
+local LANDSTALKER = "0x0969E976D376E60B" -- landstalker2, Dundreary Landstalker XL
+-- The cars the game itself sends in each area (2026-12-18 census): a police preset of
+-- the model (law check true live for each), then the look of a car the game sent.
+-- Kelly County's Bison 900 has no police preset (no lights): it keeps its Stanier;
+-- Vice-Dale's areas sent none in the census: it keeps its Montagne.
+local Looks = require("viduty/agency_looks")
+local BUFFALO_PRESET, BISON_PRESET, LANDSTALKER_PRESET = 0x84F29776, 0x272B583F, 0x82D4A58C
+
+-- A car that gets a look takes its model's CIVILIAN preset instead (2026-12-18, cars always
+-- black): a police preset puts the car on the model's police mod kit, which takes no paint,
+-- so the look's paint never went on and the car kept the kit's black. On the civilian kit
+-- every item of the game's car goes on, lightbar included, and the lights work (seen live
+-- for each area's look). The game's law check is then false: computer.luau and reader.luau
+-- count your patrol car anyway (patrol_hex), as they did for Key Lento's white car.
+local CIVILIAN_PRESET: { [string]: number } = {
+	[BUFFALO] = 0xF47867E5,
+	[STANIER] = 0x228A1F1A,
+	[LOWLINE] = 0x06540D01,
+	[MONTAGNE] = 0x6FCF6F64,
+	[BISON] = 0x11597203,
+	[LANDSTALKER] = 0x0E744229,
+}
 
 local function car(model: string, preset: number?, name: string, look: { number }?): Car
+	if look ~= nil then
+		preset = CIVILIAN_PRESET[model] or preset
+	end
 	return { model = model, preset = preset, name = name, look = look }
 end
 
@@ -120,14 +147,16 @@ local LIST: { Agency } = {
 		name = "Vice City Police Department", short = "Vice City Police",
 		-- No street officer of its own in the game's files: its bike officers.
 		men = { "0xB16CFC6294DBBBDC" }, women = { "0xDFF477347FAC5072" },
-		car = car(LOWLINE, 0xA8CE1EF9, "Lowline"), cars = {}, officers = {},
+		car = car(BUFFALO, BUFFALO_PRESET, "Buffalo", Looks.vc_1),
+		cars = { car(BUFFALO, BUFFALO_PRESET, "Buffalo", Looks.vc_1), car(MONTAGNE, 0x38332F67, "Montagne", Looks.vc_2) }, officers = {},
 		centre = { -672, -386 },
 	},
 	{
 		key = "vbpd", code = "vb", kind = "city",
 		name = "Vice Beach Police Department", short = "Vice Beach Police",
 		men = { "0x0BAF7D0D002F6FFE" }, women = { "0x104FC936332E200B" },
-		car = car(STANIER, 0xD75192A7, "Stanier"), cars = {}, officers = {},
+		car = car(BUFFALO, BUFFALO_PRESET, "Buffalo", Looks.vb_1),
+		cars = { car(BUFFALO, BUFFALO_PRESET, "Buffalo", Looks.vb_1), car(BUFFALO, BUFFALO_PRESET, "Buffalo (2)", Looks.vb_2) }, officers = {},
 		centre = { 1314, 1184 },
 	},
 	{
@@ -141,14 +170,15 @@ local LIST: { Agency } = {
 		key = "hapd", code = "ha", kind = "city",
 		name = "Hamlet Police Department", short = "Hamlet Police",
 		men = { "0xEAF0F93068C22048" }, women = { "0x2B13D818F3E5E50D" },
-		car = car(STANIER, 0x2CA274DE, "Stanier"), cars = {}, officers = {},
+		car = car(STANIER, 0x2CA274DE, "Stanier", Looks.ha_1), cars = {}, officers = {},
 		centre = { -2761, -3272 },
 	},
 	{
 		key = "capd", code = "ca", kind = "city",
 		name = "Capri Police Department", short = "Capri Police",
 		men = { "0x2E713F3A837DDE71" }, women = { "0xED75019EC9F6E151" },
-		car = car(STANIER, 0xD75192A7, "Stanier"), cars = {}, officers = {},
+		car = car(BUFFALO, BUFFALO_PRESET, "Buffalo", Looks.ca_1),
+		cars = { car(BUFFALO, BUFFALO_PRESET, "Buffalo", Looks.ca_1), car(BUFFALO, BUFFALO_PRESET, "Buffalo (2)", Looks.ca_2) }, officers = {},
 		centre = { -6982, 262 },
 	},
 	{
@@ -161,7 +191,8 @@ local LIST: { Agency } = {
 		-- game doesn't count it as police; the presets it does count (black
 		-- 38332F67 ...) won't take the white paint, before or under it (live
 		-- 2026-12-11). The lightbar takes it through lightbar.emergency_vehicle.
-		car = car(MONTAGNE, 0x6FCF6F64, "Montagne", KL_LOOK), cars = {}, officers = {},
+		car = car(MONTAGNE, 0x6FCF6F64, "Montagne", KL_LOOK),
+		cars = { car(MONTAGNE, 0x6FCF6F64, "Montagne", KL_LOOK), car(LOWLINE, 0xA8CE1EF9, "Lowline", Looks.kl_2) }, officers = {},
 		centre = { -2601, -6309 },
 	},
 	{
@@ -170,14 +201,16 @@ local LIST: { Agency } = {
 		men = { "0xB6CC503E51E60839" }, women = { "0x5EAA8DB4E0D4C9EB" }, -- boat officers (no street model)
 		desk_men = { "0xFB38739E1536B27F" }, desk_women = { "0xE0D227A44387B3E9" }, -- desk officers, over the base
 		base_men = BASE_MEN_AB, base_women = BASE_WOMEN_AB,
-		car = car(LOWLINE, 0xA8CE1EF9, "Lowline"), cars = {}, officers = {},
+		car = car(LOWLINE, 0xA8CE1EF9, "Lowline", Looks.ab_1),
+		cars = { car(LOWLINE, 0xA8CE1EF9, "Lowline", Looks.ab_1), car(LOWLINE, 0xA8CE1EF9, "Lowline (2)", Looks.ab_2) }, officers = {},
 		centre = { -2827, 3875 },
 	},
 	{
 		key = "pgpd", code = "pg", kind = "city",
 		name = "Port Gellhorn Police Department", short = "Port Gellhorn Police",
 		men = { "0x9A48388B0AD1E29F" }, women = { "0x420981563ABB7F00" },
-		car = car(STANIER, 0xD75192A7, "Stanier"), cars = {}, officers = {},
+		car = car(STANIER, 0x2CA274DE, "Stanier", Looks.pg_1),
+		cars = { car(STANIER, 0x2CA274DE, "Stanier", Looks.pg_1), car(BISON, BISON_PRESET, "Bison", Looks.pg_2) }, officers = {},
 		centre = { -6492, 3933 },
 	},
 	{
@@ -191,21 +224,21 @@ local LIST: { Agency } = {
 		key = "lcso", code = "lc", kind = "county",
 		name = "Leonard County Sheriff's Office", short = "Leonard County Sheriff",
 		men = { "0x95B5EA049863CC93" }, women = { "0xC3710A826B814AD4" },
-		car = car(MONTAGNE, 0x9C9F68DE, "Montagne"), cars = {}, officers = {},
+		car = car(BISON, BISON_PRESET, "Bison", Looks.lc_1), cars = {}, officers = {},
 		centre = { -5999, 3079 },
 	},
 	{
 		key = "lxso", code = "lx", kind = "county",
 		name = "Lummox County Sheriff's Office", short = "Lummox County Sheriff",
 		men = { "0x59D92C7037B22B6B" }, women = { "0x04A809E3AC04CBC5" },
-		car = car(STANIER, 0x8BDE041C, "Stanier"), cars = {}, officers = {},
+		car = car(LANDSTALKER, LANDSTALKER_PRESET, "Landstalker", Looks.lx_1), cars = {}, officers = {},
 		centre = { -1348, 4285 },
 	},
 	{
 		key = "mcso", code = "mc", kind = "county",
 		name = "Mariana County Sheriff's Office", short = "Mariana County Sheriff",
 		men = { "0xFCD7E3A6DE7A1CA3" }, women = { "0xD76B8C486AFE330F" },
-		car = car(STANIER, 0x7F8AE636, "Stanier"), cars = {}, officers = {},
+		car = car(BISON, BISON_PRESET, "Bison", Looks.mc_1), cars = {}, officers = {},
 		centre = { -4335, 6947 },
 	},
 	{

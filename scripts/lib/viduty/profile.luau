@@ -5,11 +5,12 @@
 -- force you use on the people around you.
 --   in:  police.duty {on, ped_type}  police.you_fired  police.ticket  police.booked
 --   out: police.notify {kind = "profile"} (a tier change)
--- No event names of its own: VISE gives a script 64 subscriptions and viDuty uses 61.
 return function(vise: any)
 local Core = require("viduty/profile_core")
 local Hub = require("viduty/hub")
 local Util = require("viduty/util")
+local Pace = require("viduty/pace")
+local Prof = require("viduty/prof")
 
 local POLL_MS = 500
 local WALLET = 0x96F2DE61 -- PATHSET_PLAYER_CURRENCY (VISE's cookbook)
@@ -82,35 +83,48 @@ end
 
 -- Our faces in the game's text: each tier's picture as a map sprite (bare, no plate), its
 -- token handed to the rules (Core.sprite_token). Made at the first polls (map calls run on
--- the script thread, not at load); the game's own faces stay if VISE can't.
+-- the script thread, not at load); the game's own faces stay if VISE can't. One face a
+-- poll (2026-12-19: all 9 in one go was a 61 ms frame live; each loads a picture).
+local FACES_PER_POLL = 1
 local faces_tries = 0
+local faces_unavailable = 0
 local face_hashes: { [number]: number } = {} -- tier -> our face's map sprite
+local faces_made = { next = 1, tokens = {} :: { [number]: string }, hashes = {} :: { [number]: number }, slots = {} :: { string } }
 local function make_faces(): { [number]: string }?
 	local map = if type(vise.gameui) == "table" then vise.gameui.map else nil
 	if type(map) ~= "table" or type(map.sprite_add) ~= "function" then
 		return {} -- this VISE has no map sprites: the game's faces
 	end
-	local tokens: { [number]: string } = {}
-	local hashes: { [number]: number } = {}
-	local slots: { string } = {}
-	for t, tier in Core.TIERS do
+	local made = faces_made
+	local added = 0
+	while made.next <= #Core.TIERS and added < FACES_PER_POLL do
+		local t = made.next
+		local tier = Core.TIERS[t]
 		local ok, h, why = pcall(map.sprite_add, "profile_" .. tier.face, { image = Core.face_path(t), frame = "none" })
 		local token = if ok and type(h) == "number" then Core.sprite_token(h) else nil
 		if token == nil then
 			local reason = tostring(if ok then why else h)
-			if reason == "unavailable" and faces_tries < 10 then
-				return nil -- not on the script thread yet: next poll
+			if reason == "unavailable" then
+				faces_unavailable += 1
+				if faces_unavailable < 10 then
+					return nil -- not on the script thread yet: next poll
+				end
 			end
 			log(string.format("our face for %s is not a map sprite (%s, %s): the game's faces", tier.name, tostring(h), reason))
 			return {}
 		end
-		tokens[t] = token
-		hashes[t] = h
-		table.insert(slots, tostring(h - Core.SPRITE_FIRST))
+		made.tokens[t] = token
+		made.hashes[t] = h
+		table.insert(made.slots, tostring(h - Core.SPRITE_FIRST))
+		made.next = t + 1
+		added += 1
 	end
-	log("our 9 faces are map sprites (slots " .. table.concat(slots, ",") .. "), drawn in the profile words")
-	face_hashes = hashes
-	return tokens
+	if made.next <= #Core.TIERS then
+		return nil -- the rest at the next polls
+	end
+	log("our 9 faces are map sprites (slots " .. table.concat(made.slots, ",") .. "), drawn in the profile words")
+	face_hashes = made.hashes
+	return made.tokens
 end
 
 -- On duty the game's own profile faces (BLIP_EMOJI_TEMPERAMENT_*: the pause menu's profile
@@ -246,6 +260,7 @@ if not profile.enabled() then
 	return
 end
 
+local on_local = vise.events.on_local or vise.events.on
 local duty_on = false
 vise.events.on("police.duty", function(p: any)
 	if type(p) ~= "table" then
@@ -257,7 +272,7 @@ vise.events.on("police.duty", function(p: any)
 	duty_on = p.on == true
 	profile.duty(duty_on)
 end)
-vise.events.on("police.you_fired", function(_p: any)
+on_local("police.you_fired", function(_p: any)
 	profile.fired()
 end)
 vise.events.on("police.ticket", function(_p: any)
@@ -268,18 +283,27 @@ vise.events.on("police.booked", function(_p: any)
 end)
 
 local faces_done = false
-if not Util.every(vise.timer, POLL_MS, function()
+-- One heavier step a poll (2026-12-19 live: the poll that made the last face also read
+-- the profile and swapped the game's 12 faces: 17-36 ms in one frame). Timed in pieces.
+local function poll()
 	if not faces_done then
 		faces_tries += 1
+		local t0 = Prof.now()
 		local tokens = make_faces()
+		Prof.span("profile faces", t0)
 		if tokens ~= nil then
 			faces_done = true
 			profile.set_faces(tokens)
+			return -- the profile and the game's faces at the next poll
 		end
 	end
-	profile.poll()
-	show_faces(if duty_on then face_hashes[profile.tier()] else nil)
+	Prof.call("profile read", profile.poll)
+	Prof.call("profile game faces", show_faces, if duty_on then face_hashes[profile.tier()] else nil)
 	let_go_pictures()
+end
+-- At its turn: the heavier jobs take a frame each (pace.luau).
+if not Util.every(vise.timer, POLL_MS, function()
+	Pace.run(vise.timer, "profile", poll)
 end, function(n: number, err: string)
 	if n <= 3 then
 		log("poll failed: " .. err)

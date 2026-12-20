@@ -42,6 +42,8 @@
 -- looks up a script thread: never called.
 
 local Util = require("viduty/util")
+local Prof = require("viduty/prof")
+local ChaseBrain = require("viduty/unit_chase_brain")
 local FIT_PER_POLL = 40 -- look items a unit's car gets a poll
 local Units = {}
 
@@ -150,6 +152,7 @@ local AIM_AGAIN_M = 20.0 -- its target moved this far: aimed again
 local AIM_AGAIN_CLOSE_M = 5.0 -- when it's close
 local AIM_EVERY = 20 -- polls (10 s): aimed again anyway (a task the game dropped)
 local STUCK_POLLS = 6 -- at rest this long away from you: it backs out
+local STUCK_WALK_BACKS, STUCK_WALK_M = 3, 60.0 -- after this many back-outs this close, it parks and the crew walks
 local REVERSE_MS = 2000
 local REPLACE_POLLS = 40 -- polls (20 s) on the road and still far: moved up
 local REPLACE_MIN_M = 70.0
@@ -192,14 +195,26 @@ local CHASE_AGAIN_POLLS = 6 -- the chase ended: given again at most this often (
 -- both is moved up sooner than outside a chase. The fleeing car at rest with a unit by it:
 -- that unit stops there and its crew get out (backup.luau gives them their jobs).
 local CHASE_FAILS_MAX = 2
+local PIT_POLLS = 12 -- a PIT try lasts at most this long (6 s)
 -- Falling behind in a car chase: the unit's engine power was raised every frame
 -- (VEHICLE::SET_VEHICLE_CHEAT_POWER_INCREASE "h,f32->", BOOST 1.6 from 60 m behind). Off
 -- since 2026-12-15 (user: units "rubber band after some time", crash easily): boost_tick
 -- stays, nothing turns it on.
 local BOOST = 1.6
+-- 2026-12-18 (user: units "too slow, or too far back"; live the primary sat 55-80 m back at the
+-- runner's pace): a primary or secondary over CATCH_UP_M past its gap gets CATCH_UP_BOOST and
+-- FAST_FLAGS (oncoming lanes to get past traffic) until it's back in.
+local CATCH_UP_M, CATCH_UP_BOOST = 15.0, 1.45 -- (35 and 1.3 the first evening: still 60-90 m back)
+-- 2026-12-18 later (user: "still don't catch up fast enough"; live they held 21-24 m/s 60-130 m back
+-- with FAST_FLAGS while the runner did 27-30): catching up, they drive with the runner's own wild
+-- style (pursuit.luau STYLE_WILD, 30+ m/s live), asked CATCH_UP_V, and over CATCH_UP_FAR_M back a
+-- bigger boost.
+local CATCH_UP_FLAGS, CATCH_UP_V = 0x18023C, 45.0
+local CATCH_UP_FAR_M, CATCH_UP_FAR_BOOST = 60.0, 1.8
 -- After the fleeing car (2026-12-15, user: units "drive like shit, crash super easily, get
 -- in the way"): a little over a runner's pace (pursuit.luau aims 27-33 m/s), on their own
 -- side of the road (CHASE_FLAGS: CALM_FLAGS, no oncoming lanes; FAST_FLAGS until then).
+local JOB_HOLD_S = 8.0 -- the chase brain's job for a unit is kept at least this long (see chase_think)
 local HUNT_V = 36.0 -- m/s asked for after the fleeing car (46 until 2026-12-15)
 local HUNT_GAP_M = 9 -- kept behind it
 local HUNT_AIM_EVERY = 12 -- polls (6 s): the follow is given again anyway
@@ -231,8 +246,8 @@ local BOX_POINTS = { -- metres along the car's forward and toward the far side
 }
 -- You right behind the fleeing car (user: "they get in your way"): a unit that isn't
 -- ahead of you follows your car instead of pushing in between you and them.
-local LEAD_M = 45.0 -- you this close to the fleeing car lead
-local LEAD_OFF_M = 85.0 -- ... and lead until you're this far back (live 2026-12-15 units switched
+local LEAD_M = 35.0 -- you this close to the fleeing car lead (45 until 2026-12-18)
+local LEAD_OFF_M = 60.0 -- (85 until 2026-12-18) ... and lead until you're this far back (live 2026-12-15 units switched
 -- between your car and theirs every few seconds as you closed and dropped back round 45 m)
 local MODE_HOLD_POLLS = 12 -- behind you / after them: kept at least 6 s
 local AHEAD_OF_YOU_M = 15.0 -- a unit this much nearer to it than you is ahead: it stays on them
@@ -259,6 +274,7 @@ export type Unit = {
 	x: number, y: number, z: number, heading: number, -- where the car is put
 	car: string?,
 	crew: { string? }, -- by slot
+	asked: number, -- crew members asked for so far (one a poll, see make_one)
 	before: { [string]: boolean },
 	target: { x: number, y: number, z: number }?, -- where it drives to
 	mode: string, -- the drive it has: "", "road", "close", "follow"
@@ -298,8 +314,15 @@ export type Unit = {
 	at_once: boolean, -- `at` is for one stop only (units.go_to)
 	runner_rest: number, -- polls the car it chases has been at rest near it
 	chase_fails: number, -- times the game's chase task ended as soon as it was given
+	job: any?, -- the chase brain's job for it (unit_chase_brain.luau)
+	job_poll: number?, -- the poll it got that job
+	pit_poll: number?, -- in a PIT: the poll it began
+	pit_heading: number?, -- the fleeing car's heading then
+	follow_gap: number?, -- the gap it was last told to keep behind the fleeing car
 	chase_retry: number, -- the age from which the chase task may be given (again)
 	boost: boolean, -- in a chase and behind: engine power raised every frame (units.boost_tick)
+	boost_far: boolean?, -- ... and far behind: the bigger boost
+	follow_fast: boolean?, -- the follow given with the catch-up style
 	chase_ended: boolean, -- it has ended before, in this chase
 	box: string?, -- its spot round the fleeing car when boxing it in: "front", "side", "rear"
 	roam: { x: number, y: number, z: number, r: number }?, -- a search circle it drives round (units.roam)
@@ -318,17 +341,63 @@ export type You = {
 }
 
 function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: () -> number? })
-	local call, log, vise = ctx.call, ctx.log, ctx.vise
+	local log, vise = ctx.log, ctx.vise
+	-- Lag hunt (2026-12-17): any one game call of the units that takes SLOW_CALL_MS or more
+	-- goes to the log by name, e.g. "units: slow call VISE::_GIVE_ITEM_TO_PED 91 ms".
+	local SLOW_CALL_MS = 8
+	local perf = if type(vise) == "table" and type(vise.perf) == "table" and type(vise.perf.now_ms) == "function" then vise.perf.now_ms else nil
+	local raw_call = ctx.call
+	local call: Call = raw_call
+	if perf ~= nil then
+		call = function(name: string, sig: string, ...: any)
+			local from = perf()
+			local function done(...: any)
+				local took = perf() - from
+				if took >= SLOW_CALL_MS then
+					log(string.format("units: slow call %s %d ms", name, math.floor(took)))
+				end
+				return ...
+			end
+			return done(raw_call(name, sig, ...))
+		end :: any
+	end
 	local list: { Unit } = {}
 	local chase_car: string? = nil -- the fleeing car in a car chase (units.chase)
+	-- The air unit's target (backup.luau sets it each poll: the chase car, someone running,
+	-- a threat; nil = you). It orbits the target and, at night, lights it up.
+	local air_target: string? = nil
+	local AIR_ORBIT_M, AIR_HEIGHT_M = 70.0, 70.0
 	local interceptor: Unit? = nil
 	local intercept_until = 0
 	local missing: string? = nil -- a create native this VISE doesn't have
 	local polls = 0
+	-- Lag (2026-12-16 live): making a crew and giving guns cost 80-180 ms a poll when all
+	-- of it ran at once. Now one heavy step a poll: a car, one officer, or one gun.
+	local heavy_poll = -1
+	local function heavy_free(): boolean
+		if heavy_poll == polls then
+			return false
+		end
+		heavy_poll = polls
+		return true
+	end
 	local last_car: string? = nil -- the car you were last in
 	local units = {}
 	units.arm = true -- settings: backup_arm (backup.luau sets it)
 	units.chase_task = true -- settings: backup_chase: the game's own chase task near the fleeing car
+	-- The chase brain (unit_chase_brain.luau; settings pursuit_unit_brain, _pit, _tools): each
+	-- unit its own job in a car chase. backup.luau sets on_job (the radio's words for a new
+	-- job) and on_ask (the units ask for spikes or a roadblock).
+	units.chase_brain = true
+	units.pit = true
+	units.tools = true
+	units.on_job = nil :: ((string, string, string) -> ())?
+	units.on_ask = nil :: ((string) -> boolean)?
+	local chase_from = 0 -- the poll the chase began
+	local last_pit = -1000 -- the poll the last PIT began
+	local asked: { [string]: boolean } = {}
+	local runner_view: any = nil -- the fleeing car this poll, as the brain sees it
+	local last_heading: number? = nil
 
 	local function position(entity: string): (number?, number?, number?)
 		local ok, x, y, z = call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", entity, true)
@@ -535,7 +604,7 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 			u.light_tries = 0
 		end
 		local _, lit = call("VEHICLE::IS_VEHICLE_SIREN_ON", "h->b", car)
-		local _, heard = call("VEHICLE::IS_VEHICLE_SIREN_AUDIO_ON", "h->b", car)
+		local heard = Util.siren_heard(call, car, lit == true)
 		local wrong = lit ~= on or (on and heard ~= sound)
 		if force or (wrong and u.light_tries < LIGHT_TRIES) then
 			if not force then
@@ -546,8 +615,14 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 			call("VEHICLE::_SET_VEHICLE_SPECIAL_LIGHTS", "h,b->", car, on)
 			call("VEHICLE::SET_VEHICLE_HAS_MUTED_SIRENS", "h,b->", car, not sound)
 			call("AUDIO::SET_SIREN_WITH_NO_DRIVER", "h,b->", car, on)
+			if on and sound then
+				-- The siren's sound checks who drives (live 2026-12-18: lights, no sound with the
+				-- desk officers at the wheel). This flag (audio 0x18, the same setter as the two above;
+				-- with true it does nothing else, traced 2026-12-18) skips that check.
+				call("AUDIO::SET_SIREN_BYPASS_MP_DRIVER_CHECK", "h,b->", car, true)
+			end
 			_, lit = call("VEHICLE::IS_VEHICLE_SIREN_ON", "h->b", car)
-			_, heard = call("VEHICLE::IS_VEHICLE_SIREN_AUDIO_ON", "h->b", car)
+			heard = sound and lit == true -- (just set: not asked, see Util.siren_heard)
 		end
 		local now = string.format("asked lights %s, siren %s; the game says lights %s, siren sound %s",
 			if on then "on" else "off", if on and sound then "on" else "off", tostring(lit), tostring(heard))
@@ -706,9 +781,7 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 		log(string.format("units: %s crew %d guns (%s, give %d): %s asked for; inventory %s", u.name, i, why, u.gun_tries[i], how,
 			if type(inventory) ~= "number" then "unread" elseif inventory == NO_INVENTORY then "NONE (the game gives nothing without one)"
 			else string.format("0x%08X", inventory)))
-		if not no_item_give then
-			give_next(u, i)
-		end
+		-- (the give itself: gun_looks, one gun a poll)
 	end
 
 	-- A gun landed: ammo for each of the set's guns they own, and the long gun into their
@@ -738,8 +811,14 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 	-- What the crew carry, a few polls after each give (once each: the log shows whether
 	-- the game's loadouts reach people VISE made).
 	local function gun_looks(u: Unit)
-		for i in u.gun_queue do
-			give_next(u, i)
+		-- Guns once the whole crew is made (they don't hold up the making), one a poll.
+		if u.phase ~= "load" and u.phase ~= "car" and u.phase ~= "crew" then
+			for i in u.gun_queue do
+				if not heavy_free() then
+					break
+				end
+				give_next(u, i)
+			end
 		end
 		for i, ped in u.crew do
 			local at = u.gun_at[i]
@@ -815,7 +894,7 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 			kind = spec.kind, name = if type(spec.name) == "string" then spec.name else spec.kind,
 			car_model = spec.car_model, preset = spec.preset, look = spec.look, fit = nil, crew_models = spec.crew_models, crew_alt = spec.crew_alt,
 			seats = spec.seats, code3 = spec.code3 == true, phase = "spot", polls = 0, age = 0, tries = 0,
-			x = 0, y = 0, z = 0, heading = 0, car = nil, crew = {}, before = {}, target = nil, mode = "",
+			x = 0, y = 0, z = 0, heading = 0, car = nil, crew = {}, asked = 0, before = {}, target = nil, mode = "",
 			follow_car = nil, aimed_poll = 0, tune = 0, launch = false, rest = 0, backing = 0, backs = 0,
 			road_polls = 0, closest = math.huge, moved = 0, held = false, speed = 0, dist = SPAWN_M, lights = "", light_tries = 0,
 			at = spec.at, place = spec.place, from = spec.from, response_slot = spec.response_slot, no_move_up = spec.no_move_up == true, why = nil, driving_off = false, arrivals = 0, data = spec.data,
@@ -949,6 +1028,9 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 			end
 			return
 		end
+		if not heavy_free() then
+			return
+		end
 		u.before = near(VEHICLES, u.x, u.y, u.z, model_set({ u.car_model }))
 		local ok, r = call(CREATE_CAR, "u64,v3,f32->i32", u.car_model, u.x, u.y, u.z, u.heading)
 		if not ok then
@@ -959,6 +1041,20 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 		elseif r ~= 0 or u.polls >= LOAD_POLLS then
 			finish(u, string.format("the game didn't take the car (%s)", tostring(r)))
 		end
+	end
+
+	-- The next crew member, beside the car. One a poll (2026-12-19 live: VISE::_CREATE_PED
+	-- took 12-96 ms each, and two in one poll made frames of 60-120 ms).
+	local function make_one(u: Unit)
+		local i = u.asked + 1
+		local m = u.crew_models[i]
+		if m == nil then
+			return
+		end
+		u.asked = i
+		local rx, ry = math.cos(u.heading), math.sin(u.heading) -- the car's right
+		local off = CREW_SIDE_M + (i - 1) * 1.5
+		call(CREATE_PED, "u64,v3,f32->i32", m, u.x + rx * off, u.y + ry * off, u.z, u.heading)
 	end
 
 	local function car_tick(u: Unit)
@@ -980,11 +1076,8 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 				if u.kind == "air" then call("VEHICLE::SET_HELI_BLADES_FULL_SPEED", "h->", car) end
 				-- The crew next: those of their models here already are not them.
 				u.before = near(ctx.ped_type(), u.x, u.y, u.z, model_set(u.crew_models))
-				local rx, ry = math.cos(u.heading), math.sin(u.heading) -- the car's right
-				for i, m in u.crew_models do
-					local off = CREW_SIDE_M + (i - 1) * 1.5
-					call(CREATE_PED, "u64,v3,f32->i32", m, u.x + rx * off, u.y + ry * off, u.z, u.heading)
-				end
+				make_one(u)
+				heavy_free()
 				u.phase, u.polls = "crew", 0
 				log(string.format("units: %s car there after %d poll(s)", u.name, u.age))
 				return
@@ -1000,6 +1093,9 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 		if not valid(car) then
 			finish(u, "the car is gone")
 			return
+		end
+		if u.asked < #u.crew_models and u.polls < FIND_POLLS and heavy_free() then
+			make_one(u)
 		end
 		local nearby = near(ctx.ped_type(), u.x, u.y, u.z, model_set(u.crew_models))
 		for ped, model in nearby do
@@ -1290,6 +1386,165 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 		return true
 	end
 
+	-- The chase brain's job for this unit, driven. true: handled.
+	local function job_tick(u: Unit, runner: string, rz: number, rv: number, cx: number, cy: number, d: number): boolean
+		local job = u.job :: any
+		local driver, car = u.crew[1], u.car
+		local r = runner_view
+		u.boost = false -- (a primary or secondary far back: on again below)
+		if job.job == "unstick" then
+			if u.backing == 0 then
+				u.backs += 1
+				u.backing = 3
+				u.mode, u.target = "", nil
+				call("TASK::TASK_VEHICLE_TEMP_ACTION", "h,h,i32,i32->", driver, car, if u.backs % 2 == 0 then 13 else 14, REVERSE_MS)
+			end
+			return true
+		elseif job.job == "primary" or job.job == "secondary" then
+			local gap = job.gap or HUNT_GAP_M
+			local behind = d > gap + CATCH_UP_M
+			u.boost = behind
+			u.boost_far = d > gap + CATCH_UP_FAR_M
+			if u.mode ~= "hunt" or u.follow_car ~= runner or u.follow_gap ~= gap or u.follow_fast ~= behind or u.age - u.aimed_poll >= HUNT_AIM_EVERY then
+				call("TASK::TASK_VEHICLE_FOLLOW", "h,h,h,f32,i32,i32,b->", driver, car, runner, if behind then CATCH_UP_V else HUNT_V, if behind then CATCH_UP_FLAGS else CHASE_FLAGS, math.floor(gap), false)
+				u.target, u.mode, u.aimed_poll, u.follow_car, u.follow_gap, u.follow_fast = { x = r.x, y = r.y, z = rz }, "hunt", u.age, runner, gap, behind
+				u.tune = 1
+			end
+			return true
+		elseif job.job == "parallel" or job.job == "cutoff" then
+			local px, py = ChaseBrain.point(r, job)
+			if px == nil or py == nil then
+				return false
+			end
+			local t = u.target
+			if u.mode == job.job and t ~= nil and dist(t.x, t.y, px, py) <= 35 and u.age - u.aimed_poll < 8 then
+				return true
+			end
+			local nx, ny, nz = road(px, py, rz)
+			if nx == nil or ny == nil or nz == nil or math.abs(nz - rz) > 12 then
+				return false -- no road there: it follows the car meanwhile
+			end
+			local close = job.job == "cutoff" and dist(cx, cy, nx, ny) <= CLOSE_M
+			if drive(u, nx, ny, nz, close) then
+				u.mode = job.job
+				u.tune = if close then 0 else 1
+			end
+			return true
+		elseif job.job == "pit" then
+			-- At the corner just behind it, a little faster than it, aimed where it will be.
+			local lead = rv * 0.6
+			local px, py = ChaseBrain.pit_point(r, job.side or 1)
+			px, py = px + r.fx * lead, py + r.fy * lead
+			call(DRIVE, "h,h,v3,f32,i32,u32,i32,f32,f32->", driver, car, px, py, rz, rv + 4.0, 0, 0, FAST_FLAGS, 0.0, 0.0)
+			u.target, u.mode, u.aimed_poll, u.follow_car = { x = px, y = py, z = rz }, "pit", u.age, nil
+			u.tune = 0
+			return true
+		end
+		return false
+	end
+
+	-- The chase brain, once a poll: what each backup unit in the chase does now.
+	local function chase_think()
+		local runner = chase_car
+		if not units.chase_brain or runner == nil or not valid(runner) then
+			runner_view, last_heading = nil, nil
+			return
+		end
+		local rx, ry = position(runner)
+		local ok_f, fx, fy = call("ENTITY::GET_ENTITY_FORWARD_VECTOR", "h->v3", runner)
+		local _, rspeed = call("ENTITY::GET_ENTITY_SPEED", "h->f32", runner)
+		local _, heading = call("ENTITY::GET_ENTITY_HEADING", "h->f32", runner)
+		if rx == nil or ry == nil or not ok_f or type(fx) ~= "number" or type(fy) ~= "number" or not finite(fx) or not finite(fy) then
+			runner_view = nil
+			return
+		end
+		local n = math.sqrt(fx * fx + fy * fy)
+		if n < 0.1 then
+			runner_view = nil
+			return
+		end
+		local turn = 0
+		if type(heading) == "number" and last_heading ~= nil then
+			local dh = (heading - last_heading + 540) % 360 - 180
+			turn = dh / 0.5 -- degrees a second (a poll is 0.5 s)
+		end
+		last_heading = if type(heading) == "number" then heading else nil
+		local r = { x = rx, y = ry, v = if type(rspeed) == "number" then rspeed else 0, fx = fx / n, fy = fy / n, turn = turn, people = 0 }
+		runner_view = r
+		local views = {}
+		local by_name: { [string]: Unit } = {}
+		for _, u in list do
+			if u.kind == "backup" and u.phase == "drive" and u.at == nil and u ~= interceptor and valid(u.car) then
+				local cx, cy = position(u.car)
+				if cx ~= nil and cy ~= nil then
+					by_name[u.name] = u
+					table.insert(views, { name = u.name, x = cx, y = cy, v = u.speed or 0, job = if u.job ~= nil then u.job.job else nil,
+						job_s = (polls - (u.job_poll or polls)) * 0.5, rest_s = u.rest * 0.5,
+						pit_s = if u.pit_poll ~= nil then (polls - u.pit_poll) * 0.5 else nil })
+				end
+			end
+		end
+		local you_pos = units.you_view
+		local plan = ChaseBrain.plan({
+			runner = r,
+			you = you_pos or { x = 0, y = 0, driving = false },
+			units = views,
+			chase_s = (polls - chase_from) * 0.5,
+			pit = units.pit,
+			since_pit_s = (polls - last_pit) * 0.5,
+			tools = units.tools,
+			spikes_asked = asked.spikes == true,
+			roadblock_asked = asked.roadblock == true,
+		})
+		for name, job in plan.jobs do
+			local u = by_name[name]
+			if u == nil then
+				continue
+			end
+			local was = if u.job ~= nil then u.job.job else nil
+			if job.job == "pit" and u.pit_poll == nil then
+				u.pit_poll, u.pit_heading, last_pit = polls, heading, polls
+			end
+			-- A job is kept JOB_HOLD_S (each new job is a new drive order: live 2026-12-18 units
+			-- swapped every 1-3 s, primary/convoy/parallel, and crawled), unless it must change.
+			local forced = job.job == "box" or job.job == "unstick" or job.job == "pit" or job.job == "primary"
+				or was == "pit" or was == "box" or was == "unstick" or was == "convoy" -- (you fell back: a unit takes the lead at once)
+			if was ~= nil and was ~= job.job and not forced and (polls - (u.job_poll or polls)) * 0.5 < JOB_HOLD_S then
+				continue
+			end
+			if was ~= job.job then
+				u.job_poll = polls
+				log(string.format("units: %s: %s (%s)", u.name, job.job, job.why))
+				if units.on_job ~= nil then
+					units.on_job(u.name, job.job, job.why)
+				end
+				if was == "pit" or was == "unstick" then
+					u.mode, u.target = "", nil -- the next order is given at once
+				end
+			end
+			u.job = job
+			-- A PIT ends after PIT_POLLS, or once it has spun.
+			if u.pit_poll ~= nil then
+				local spun = type(heading) == "number" and type(u.pit_heading) == "number"
+					and math.abs((heading - u.pit_heading + 540) % 360 - 180) >= 70
+				if spun or polls - u.pit_poll >= PIT_POLLS or job.job ~= "pit" then
+					log(string.format("units: %s: PIT %s", u.name, if spun then "worked: it spun" else "missed"))
+					if spun and units.on_job ~= nil then
+						units.on_job(u.name, "pit_done", "it spun")
+					end
+					u.pit_poll, u.pit_heading = nil, nil
+					u.job = { job = "primary", why = "after the PIT", gap = ChaseBrain.PRIMARY_GAP_M }
+				end
+			end
+		end
+		if plan.ask ~= nil and not asked[plan.ask] then
+			asked[plan.ask] = true
+			local ok = units.on_ask ~= nil and units.on_ask(plan.ask)
+			log(string.format("units: the units ask for %s (%.0f s into the chase)%s", plan.ask, (polls - chase_from) * 0.5,
+				if ok then "" else ": not sent"))
+		end
+	end
+
 	local function drive_tick(u: Unit, s: You)
 		local car, driver = u.car, u.crew[1]
 		if not valid(car) or not alive(driver) then
@@ -1369,7 +1624,7 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 		if u.tune > 0 then
 			u.tune -= 1
 			if u.tune == 0 and u.mode ~= "close" and u.mode ~= "" then
-				local top = if u.mode == "hunt" or u.mode == "convoy" or u.mode == "chase" then HUNT_V elseif u.mode == "follow" then FOLLOW_V elseif u.code3 then FAST_V else CALM_V
+				local top = if u.mode == "hunt" and u.follow_fast then CATCH_UP_V elseif u.mode == "hunt" or u.mode == "convoy" or u.mode == "chase" or u.mode == "parallel" then HUNT_V elseif u.mode == "follow" then FOLLOW_V elseif u.code3 then FAST_V else CALM_V
 				call("TASK::SET_DRIVE_TASK_CRUISE_SPEED", "h,f32->", driver, top)
 				if u.launch then
 					u.launch = false
@@ -1420,6 +1675,11 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 		end
 		if v < 1.0 then
 			u.rest += 1
+			if u.rest >= STUCK_POLLS and d > PARK_NEAR_M and u.backs >= STUCK_WALK_BACKS and d <= STUCK_WALK_M then
+				-- Live 2026-12-16 a K9 car backed out 16 times 36 m away: close enough, the crew walks.
+				arrive(u, d, "stuck nearby; the crew walks the rest")
+				return
+			end
 			if u.rest >= STUCK_POLLS and d > PARK_NEAR_M then
 				u.rest, u.backs = 0, u.backs + 1
 				u.backing = 4
@@ -1440,7 +1700,11 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 		if hunt and box_tick(u, s, runner :: string, rx :: number, ry :: number, rz :: number, rv, cx, cy, v, d) then
 			return
 		end
-		if hunt and convoy_tick(u, s, rx :: number, ry :: number, rv, d) then
+		local brained = hunt and units.chase_brain and u.job ~= nil and runner_view ~= nil
+		if hunt and (not brained or u.job.job == "convoy") and convoy_tick(u, s, rx :: number, ry :: number, rv, d) then
+			return
+		end
+		if brained and job_tick(u, runner :: string, rz :: number, rv, cx, cy, d) then
 			return
 		end
 		local away = u.road_polls >= AWAY_POLLS and d > u.closest + AWAY_M and d > REPLACE_HI_M
@@ -1464,7 +1728,7 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 		-- task won't hold, following the fleeing car as units follow yours.
 		if hunt then
 			local target: string = runner :: string
-			if d <= CHASE_M and u.chase_fails < CHASE_FAILS_MAX and units.chase_task then
+			if d <= CHASE_M and u.chase_fails < CHASE_FAILS_MAX and units.chase_task and not units.chase_brain then
 				if u.mode == "chase" then
 					local ok_s, status = call("TASK::GET_SCRIPT_TASK_STATUS", "h,i32,b->i32", driver, CHASE_TASK, false)
 					if ok_s and type(status) == "number" and status > 2 then
@@ -1739,17 +2003,78 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 			end
 			return
 		end
-		if u.polls == 1 or u.polls % 14 == 0 then
-			local phase = math.floor(u.polls / 14) * math.pi / 2
-			call("TASK::_TASK_HELI_GO_TO_COORD", "h,v3,f32->", pilot,
-				s.x + math.cos(phase) * 90, s.y + math.sin(phase) * 90, s.z + 100, 26.0)
+		-- Over the target (else you): a lower, tighter orbit when there's someone to watch.
+		local cx, cy, cz, r, h = s.x, s.y, s.z, 90.0, 100.0
+		local t = air_target
+		if t ~= nil and valid(t) then
+			local tx, ty, tz = position(t)
+			if tx ~= nil and ty ~= nil and tz ~= nil then
+				cx, cy, cz, r, h = tx, ty, tz, AIR_ORBIT_M, AIR_HEIGHT_M
+			end
 		end
+		if t ~= u.data.air_on then
+			u.data.air_on = t
+			u.data.air_since = u.polls
+			log(string.format("units: %s over %s", u.name, if t ~= nil then "the suspect" else "you"))
+		end
+		local every = if t ~= nil then 6 else 14
+		if u.polls == 1 or (u.polls - (u.data.air_since or 0)) % every == 0 then
+			local phase = math.floor(u.polls / every) * math.pi / (if t ~= nil then 3 else 2)
+			call("TASK::_TASK_HELI_GO_TO_COORD", "h,v3,f32->", pilot,
+				cx + math.cos(phase) * r, cy + math.sin(phase) * r, cz + h, if t ~= nil then 34.0 else 26.0)
+		end
+		-- The searchlight at night (19:00-06:00): the game's AI aims it (canBeUsedByAI).
+		if u.polls % 10 == 1 then
+			local ok_h, hour = call("CLOCK::GET_CLOCK_HOURS", "->i32")
+			local night = ok_h and type(hour) == "number" and (hour >= 19 or hour < 6)
+			if night ~= u.data.light then
+				u.data.light = night
+				call("VEHICLE::SET_VEHICLE_SEARCHLIGHT", "h,b,b,b->", u.car, night, true, false)
+				log(string.format("units: %s searchlight %s", u.name, if night then "on" else "off"))
+			end
+		end
+	end
+	function units.set_air_target(p: string?)
+		air_target = p
 	end
 
 	-- Every poll (half a second) on duty: moves each unit on. `me`: your ped.
+	-- Lag hunt (2026-12-16): each unit's step this poll that took SLOW_STEP_MS or more, e.g.
+	-- "2-Adam-12 crew 120 ms" (backup.luau logs them with a slow tick). VISE's clock: whole ms.
+	units.slow_steps = {} :: { string }
+	local SLOW_STEP_MS = 5
+	-- (2026-12-19: VISE's fine clock when viduty.luau set it up; vise.stats made a table a read)
+	local function ms_now(): number?
+		if Prof.on() then
+			return Prof.now()
+		end
+		local ok, st = pcall(function() return vise.stats() end)
+		return if ok and type(st) == "table" and type(st.uptime_ms) == "number" then st.uptime_ms else nil
+	end
+	-- Each step's time is also a piece of viduty.luau's cost lines: "units <phase>".
+	local step_keys: { [string]: string } = {}
+	local function step_key(phase: string): string
+		local key = step_keys[phase]
+		if key == nil then
+			key = "units " .. phase
+			step_keys[phase] = key
+		end
+		return key
+	end
 	function units.poll(me: string?)
 		polls += 1
+		table.clear(units.slow_steps)
+		local poll_from = ms_now()
 		local s = if me ~= nil then you(me) else nil
+		units.you_view = if s ~= nil then { x = s.x, y = s.y, driving = s.driving and s.car ~= nil } else nil
+		chase_think()
+		local you_to = ms_now()
+		if poll_from ~= nil and you_to ~= nil then
+			Prof.piece("units finding you", you_to - poll_from)
+		end
+		if poll_from ~= nil and you_to ~= nil and you_to - poll_from >= SLOW_STEP_MS then
+			table.insert(units.slow_steps, string.format("finding you %.0f ms", you_to - poll_from))
+		end
 		for i = #list, 1, -1 do
 			local u = list[i]
 			if u.phase == "gone" then
@@ -1763,7 +2088,9 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 			end
 			u.polls += 1
 			u.age += 1
+			local look_from = ms_now()
 			gun_looks(u)
+			local guns_to = ms_now()
 			if u.fit ~= nil then
 				local done = u.fit.step(FIT_PER_POLL)
 				if done ~= nil then
@@ -1771,9 +2098,20 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 					log(string.format("units: %s's look: %s", u.name, done))
 				end
 			end
+			local fit_to = ms_now()
+			if look_from ~= nil and guns_to ~= nil and fit_to ~= nil then
+				Prof.piece("units guns and looks", fit_to - look_from)
+				if guns_to - look_from >= SLOW_STEP_MS then
+					table.insert(units.slow_steps, string.format("%s guns %.0f ms", u.name, guns_to - look_from))
+				end
+				if fit_to - guns_to >= SLOW_STEP_MS then
+					table.insert(units.slow_steps, string.format("%s outfit %.0f ms", u.name, fit_to - guns_to))
+				end
+			end
 			if s == nil then
 				continue
 			end
+			local step_from, step_phase = ms_now(), u.phase
 			if u.phase == "spot" then
 				if u.tries == 0 and not (present(CREATE_CAR, "u64,v3,f32->i32") and present(CREATE_PED, "u64,v3,f32->i32")) then
 					missing = if present(CREATE_CAR, "u64,v3,f32->i32") then CREATE_PED else CREATE_CAR
@@ -1800,6 +2138,14 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 			elseif u.phase == "leaving" then
 				leaving_tick(u, s)
 			end
+			local step_to = ms_now()
+			if step_from ~= nil and step_to ~= nil then
+				Prof.piece(step_key(step_phase), step_to - step_from)
+			end
+			if step_from ~= nil and step_to ~= nil and step_to - step_from >= SLOW_STEP_MS then
+				table.insert(units.slow_steps, string.format("%s %s%s %.0f ms", u.name, step_phase,
+					if u.phase ~= step_phase then " -> " .. u.phase else "", step_to - step_from))
+			end
 			if u.phase ~= "gone" and polls % KEEP_EVERY == 0 then
 				for _, ped in u.crew do
 					if valid(ped) then
@@ -1807,6 +2153,10 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 					end
 				end
 			end
+		end
+		local poll_to = ms_now()
+		if poll_from ~= nil and poll_to ~= nil and poll_to - poll_from >= SLOW_STEP_MS then
+			table.insert(units.slow_steps, string.format("all units %.0f ms", poll_to - poll_from))
 		end
 	end
 
@@ -1817,6 +2167,9 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 		end
 		if u.phase == "there" then
 			return "on scene"
+		elseif u.kind == "air" and u.phase == "drive" and (u.dist or math.huge) <= AIR_ORBIT_M + AIR_HEIGHT_M + 30 then
+			-- Circling over you (live 2026-12-16 it said "en route: 139 m" the whole time).
+			return "overhead"
 		elseif u.phase == "leaving" or u.phase == "gone" then
 			return "leaving"
 		elseif u.phase == "drive" and (u.mode == "chase" or u.mode == "hunt") then
@@ -1860,6 +2213,11 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 	function units.chase(car: string?)
 		if car ~= chase_car then
 			interceptor = nil
+			chase_from, last_pit, runner_view, last_heading = polls, polls - 1000, nil, nil
+			table.clear(asked)
+			for _, u in list do
+				u.job, u.job_poll, u.pit_poll, u.pit_heading = nil, nil, nil, nil
+			end
 			log(if car ~= nil then "units: a car chase: backup units go for the fleeing car" else "units: no car chase")
 			for _, u in list do
 				u.runner_rest, u.chase_fails, u.chase_retry, u.chase_ended, u.box = 0, 0, 0, false, nil
@@ -1889,7 +2247,7 @@ function Units.new(ctx: { call: Call, log: (string) -> (), vise: any, ped_type: 
 		end
 		for _, u in list do
 			if u.boost and valid(u.car) then
-				call("VEHICLE::SET_VEHICLE_CHEAT_POWER_INCREASE", "h,f32->", u.car, BOOST)
+				call("VEHICLE::SET_VEHICLE_CHEAT_POWER_INCREASE", "h,f32->", u.car, if u.boost_far then CATCH_UP_FAR_BOOST else CATCH_UP_BOOST)
 			end
 		end
 	end

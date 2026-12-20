@@ -1,0 +1,161 @@
+name: viDuty event budget
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/**/*.luau'
+      - '.github/workflows/event-budget.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  subscriptions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch Luau and the VISE 0.6.2 libraries
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o luau.zip https://github.com/luau-lang/luau/releases/download/0.750/luau-ubuntu.zip
+          curl -fsSL --retry 3 -o vise.zip https://github.com/letilav0/VISE/releases/download/v0.6.2/VISE-Runner-Bundle-0.6.2-windows-x64.zip
+          echo '4590dfc8af7dfcec163ab8a0947a5f90dbdca7bb5e12e2cb169dbe8f6e878cab  luau.zip' | sha256sum -c -
+          echo '55b56d9967b983a8c5e0f09a433e051b9914887eb33e6e427603b5f421fc5cb2  vise.zip' | sha256sum -c -
+          unzip -q luau.zip luau
+          chmod +x luau
+          unzip -qj vise.zip '*/scripts/lib/*.luau' -d lib
+
+      - name: Load viDuty with the UI kit and count actual registration attempts
+        run: |
+          python3 - <<'PY' > "$RUNNER_TEMP/check.luau"
+          import json
+          import os
+          from pathlib import Path
+
+          print("local modules = {}")
+          for root in (Path(os.environ["RUNNER_TEMP"]) / "lib", Path("scripts/lib")):
+              for path in sorted(root.rglob("*.luau")):
+                  name = path.relative_to(root).with_suffix("").as_posix()
+                  print(f"modules[{json.dumps(name)}] = function(require, vise)")
+                  print(path.read_text(encoding="utf-8-sig"))
+                  print("end")
+          PY
+          cat >> "$RUNNER_TEMP/check.luau" <<'LUA'
+          local counts, rejected, total = {}, {}, 0
+          local function subscribe(name)
+              if total >= 64 then
+                  table.insert(rejected, name)
+                  error("Luau event subscription limit exceeded")
+              end
+              total += 1
+              counts[name] = (counts[name] or 0) + 1
+              return total
+          end
+
+          local function noop() return nil end
+          local function no() return false end
+          local failures = {}
+          local vise = {
+              events = { on = subscribe, emit = function() return 0 end },
+              log = function(line)
+                  if line:find("didn't load", 1, true) then table.insert(failures, line) end
+                  print(line)
+              end,
+              native = { available = function() return true end, call = no, handle_valid = no, resolve = no },
+              input = { is_down = no, just_pressed = no, pad_connected = no, pad_is_down = no },
+              timer = { every = noop, after = noop },
+              storage = { get = noop, set = noop, remove = noop },
+              stats = function() return { ticks = 0, uptime_ms = 0 } end,
+              joaat = function() return 1234 end,
+              mm3_64 = function() return "abcdefgh" end,
+              on_tick = noop, on_unload = noop, wait = coroutine.yield,
+              ui = {}, game_ui = {}, audio = {}, hud = {},
+          }
+
+          local cache = {}
+          local function require(name)
+              if cache[name] == nil then
+                  local load = assert(modules[name], "Missing module " .. name)
+                  cache[name] = load(require, vise)
+              end
+              return cache[name]
+          end
+
+          -- Use the instance wired by duty, so a producer that bypasses the bus fails this test.
+          local Presence = require("viduty/presence")
+          local newPresence, presence = Presence.new, nil
+          Presence.new = function(deps)
+              presence = newPresence(deps)
+              return presence
+          end
+          local Bus = require("viduty/bus")
+          local listen = Bus.listen_local
+          local received = {}
+          Bus.listen_local = function(self, part, name, callback)
+              if name ~= "police.you_fired" then return listen(self, part, name, callback) end
+              listen(self, part, name, function(payload)
+                  callback(payload)
+                  received[part] = (received[part] or 0) + 1
+              end)
+          end
+
+          local function loadMod()
+          LUA
+          cat scripts/viduty.luau >> "$RUNNER_TEMP/check.luau"
+          cat >> "$RUNNER_TEMP/check.luau" <<'LUA'
+
+          end
+          loadMod()
+          assert(#failures == 0, table.concat(failures, "\n"))
+          assert(#rejected == 0, "Rejected by VISE: " .. table.concat(rejected, ", "))
+          local public = {
+              "vise.ui_kit.focus", "vise.ui_kit.mods", "police.ask_stopped",
+              "police.map.set", "police.map.route", "police.map.clear",
+          }
+          for _, name in public do
+              assert(counts[name] == 1, "Expected one subscription for " .. name)
+          end
+          for _, name in {"busy", "real_name", "you_fired", "hint_ask", "hint_state", "hint_closed"} do
+              assert(not counts["police." .. name], "Internal event subscribed on VISE: police." .. name)
+          end
+          print(string.format("%d of 64 subscriptions used", total))
+          if total >= 62 then print("::warning::Two or fewer VISE subscriptions left") end
+
+          local forwarded = 0
+          vise.events.emit = function(name)
+              if name == "police.you_fired" then forwarded += 1 end
+              return 0
+          end
+          vise.native.call = function(name)
+              if name == "WEAPON::GET_SELECTED_PED_WEAPON" then return 1 end
+              return name == "PED::IS_PED_SHOOTING"
+          end
+          local player = string.rep("1", 16)
+          presence.check(player)
+          presence.frame(player)
+          presence.frame(player)
+          assert(received.dispatch == 1, "Backup missed or repeated police.you_fired")
+          assert(received.profile == 1, "Profile missed or repeated police.you_fired")
+          assert(forwarded == 1, "Expected one outgoing police.you_fired")
+
+          -- Exhaust a separate bus and check that rejected listeners still work locally.
+          local messages, deliveries = {}, 0
+          local function full() error("Luau event subscription limit exceeded") end
+          local bus = require("viduty/bus").new({ on = full, emit = noop }, function(line)
+              table.insert(messages, line)
+          end)
+          local events = bus:part("map")
+          local function receive() deliveries += 1 end
+          events.on_external("first", receive)
+          events.on("first", receive)
+          events.on_external("second", receive)
+          assert(#messages == 2 and messages[1]:find("first") and messages[2]:find("second"))
+          assert(events.emit("first") == 2 and events.emit("second") == 1 and deliveries == 3)
+          bus:log_subscriptions()
+          assert(messages[3]:find("2 rejected"))
+          LUA
+          "$RUNNER_TEMP/luau" "$RUNNER_TEMP/check.luau"

@@ -24,6 +24,7 @@ local UIKit = require("viduty/uikit")
 local Look = require("viduty/look")
 local Screens = require("viduty/screens")
 local Util = require("viduty/util")
+local Prof = require("viduty/prof")
 
 local Subtitles = {}
 
@@ -136,7 +137,9 @@ local function play(l: Line, file: string): string?
 		if from ~= nil then
 			local x, y, z = mouth(from)
 			if x ~= nil and ears() then
+				local t_clip = Prof.now()
 				local ok, id = pcall(a.play_at, DIR .. file, x, y, z, if l.kind == "me" then VOICE else VOICE_THEM)
+				Prof.span("voice clip start", t_clip)
 				if ok and type(id) == "number" then
 					voice, voice_from = id, from
 					return " (voiced)"
@@ -144,7 +147,9 @@ local function play(l: Line, file: string): string?
 			end
 		end
 	end
+	local t_clip = Prof.now()
 	local ok, played = pcall(a.play, DIR .. file)
+	Prof.span("voice clip start", t_clip)
 	return if ok and played == true then " (voiced, flat)" else nil
 end
 
@@ -332,6 +337,12 @@ local function classic_up(): boolean
 end
 
 local function step()
+	-- Nothing up, queued, waiting or playing (most of the time): nothing to do, and the
+	-- clock starts again with the next line (2026-12-19: no vise.stats table every frame).
+	if cur == nil and gap <= 0 and #queue == 0 and #due == 0 and voice == nil then
+		last_s = nil
+		return
+	end
 	local ok_s, st = pcall(vise_.stats)
 	local t = if ok_s and type(st) == "table" and type(st.uptime_ms) == "number" then st.uptime_ms / 1000 else now_s + 1 / 30
 	local dt = if last_s ~= nil then math.clamp(t - (last_s :: number), 0, 0.25) else 1 / 30
@@ -380,7 +391,7 @@ function Subtitles.start(v: any, logger: (string) -> (), is_custom: () -> boolea
 	custom = is_custom
 	local ok = Util.every(v.timer, 1, step, function(n: number, e: string)
 		log(string.format("subtitle: a step failed (%d so far): %s", n, e))
-	end)
+	end, "subtitles")
 	if not ok then
 		log("subtitle: no timer: subtitles can't run")
 	end

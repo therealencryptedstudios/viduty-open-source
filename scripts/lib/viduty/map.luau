@@ -81,6 +81,7 @@
 -- queue work. Cost: logged once a minute on duty.
 return function(vise: any)
 local Util = require("viduty/util")
+local Pace = require("viduty/pace")
 local Settings = require("viduty/settings")
 local Booking = require("viduty/booking")
 local Prompts = require("viduty/prompts")
@@ -492,8 +493,9 @@ end
 -- the mod's own, heard inside it (on_local), so the map takes 3 of VISE's 64
 -- subscriptions a script may hold.
 local listen_local = vise.events.on_local or vise.events.on
+local listen_external = vise.events.on_external or vise.events.on
 local function on(name: string, op: string)
-	local listen = if string.sub(name, 1, 11) == "police.map." then vise.events.on else listen_local
+	local listen = if string.sub(name, 1, 11) == "police.map." then listen_external else listen_local
 	listen(name, function(p: any)
 		if ON then
 			table.insert(queue, { op = op, p = p })
@@ -761,7 +763,13 @@ local function check_station_press()
 	end
 end
 
-local checking_each_tick = STATION_PROMPTS_ON and Util.every(vise.timer, 1, check_station_press, function(n: number, err: string)
+-- Every tick while a station's prompt is up; with none up (most of the time) only every
+-- STATION_IDLE_MS (2026-12-19: idle work slowed down; a new prompt is read within that).
+local STATION_IDLE_MS = 100
+local function station_wait_ms(): number
+	return if next(station_prompt) ~= nil then 1 else STATION_IDLE_MS
+end
+local checking_each_tick = STATION_PROMPTS_ON and Util.every(vise.timer, station_wait_ms, check_station_press, function(n: number, err: string)
 	log(string.format("station prompt check failed (%d so far): %s", n, err))
 end)
 
@@ -927,8 +935,7 @@ local function pass()
 end
 
 if (ON or STATION_PROMPTS_ON) and vise.timer ~= nil then
-	vise.timer.every(PASS_MS, function()
-		clock_ms += PASS_MS
+	local function pass_safe()
 		local ok, err = pcall(pass)
 		if not ok then
 			log("pass failed: " .. tostring(err))
@@ -939,6 +946,11 @@ if (ON or STATION_PROMPTS_ON) and vise.timer ~= nil then
 				log("station prompts failed: " .. tostring(err_s))
 			end
 		end
+	end
+	-- At its turn: the heavier jobs take a frame each (pace.luau); the clock keeps the beat.
+	vise.timer.every(PASS_MS, function()
+		clock_ms += PASS_MS
+		Pace.run(vise.timer, "map", pass_safe)
 	end)
 	-- Already on duty when this loads (a reload): duty.luau answers police.ask_stopped with police.duty.
 	vise.events.emit("police.ask_stopped", {})
